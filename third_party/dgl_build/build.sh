@@ -35,19 +35,26 @@ case "${NVCC_VERSION}" in
     *) echo "need a CUDA 12 toolkit, found ${NVCC_VERSION} in ${CUDA_HOME}" >&2; exit 1 ;;
 esac
 
+# conda-forge keeps the CUDA headers in targets/x86_64-linux/include, where FindCUDA does not look,
+# and FindCUDA clears include settings given on a fresh build folder. So the toolkit is presented in
+# the standard layout: bin, include, lib64 and nvvm as links in cuda_root.
+if [ ! -f "${CUDA_HOME}/include/cuda_runtime.h" ] && [ -f "${CUDA_HOME}/targets/x86_64-linux/include/cuda_runtime.h" ]; then
+    ROOT="${BUILD_DIR}/cuda_root"
+    rm -rf "${ROOT}"
+    mkdir -p "${ROOT}"
+    ln -s "${CUDA_HOME}/bin" "${ROOT}/bin"
+    ln -s "${CUDA_HOME}/targets/x86_64-linux/include" "${ROOT}/include"
+    ln -s "${CUDA_HOME}/lib" "${ROOT}/lib64"
+    if [ -d "${CUDA_HOME}/nvvm" ]; then
+        ln -s "${CUDA_HOME}/nvvm" "${ROOT}/nvvm"
+    fi
+    CUDA_HOME="${ROOT}"
+fi
+
 export CUDA_HOME
 export PATH="${CUDA_HOME}/bin:${PATH}"
 export TORCH_CUDA_ARCH_LIST="$(for a in ${CUDA_ARCHS}; do printf '%s.%s;' "${a%?}" "${a: -1}"; done | sed 's/;$//')"
 PTX="${CUDA_ARCHS##* }"
-
-# conda-forge places CUDA headers and libraries under targets/x86_64-linux
-TARGET_DIR="${CUDA_HOME}/targets/x86_64-linux"
-CMAKE_TARGET=()
-if [ -d "${TARGET_DIR}/include" ]; then
-    export CPATH="${TARGET_DIR}/include${CPATH:+:${CPATH}}"
-    export LIBRARY_PATH="${TARGET_DIR}/lib:${TARGET_DIR}/lib/stubs${LIBRARY_PATH:+:${LIBRARY_PATH}}"
-    CMAKE_TARGET=(-DCUDA_TOOLKIT_TARGET_DIR="${TARGET_DIR}" -DCUDA_TOOLKIT_INCLUDE="${TARGET_DIR}/include")
-fi
 echo "building DGL for sm ${CUDA_ARCHS} (torch ${TORCH_CUDA_ARCH_LIST}, PTX ${PTX}) with CUDA ${NVCC_VERSION} in ${CUDA_HOME}, ${JOBS} jobs"
 
 if [ ! -d "${DGL_SRC}/.git" ]; then
@@ -64,7 +71,6 @@ cmake .. \
     -DBUILD_TYPE=release \
     -DUSE_CUDA=ON \
     -DCUDA_TOOLKIT_ROOT_DIR="${CUDA_HOME}" \
-    ${CMAKE_TARGET[@]+"${CMAKE_TARGET[@]}"} \
     -DCUDA_ARCH_NAME=Manual \
     -DCUDA_ARCH_BIN="${CUDA_ARCHS}" \
     -DCUDA_ARCH_PTX="${PTX}" \

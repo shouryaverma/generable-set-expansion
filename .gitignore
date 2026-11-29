@@ -231,3 +231,4 @@ figures/
 *.pt
 *.npz
 *.pkl
+third_party/dgl_build/cuda_root/
