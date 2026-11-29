@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Builds the DGL 2.5 wheel against torch 2.7.1 (CUDA 12.8 build) into third_party/wheels.
+# Run through "pixi run build" so the CUDA 12.9 toolchain of this folder's environment is used.
 #   CUDA_ARCHS  compute capabilities without the dot, separated by spaces. Default: the local GPU
 #               (120 on the RTX 5070 Ti, 89 on the RTX 4090). "89 120" builds one wheel for both.
-#   CUDA_HOME   a CUDA 12 toolkit. Default: the first of /usr/local/cuda-12.8, /usr/local/cuda-12.9
-#               and /usr/local/cuda that has nvcc. The system CUDA is only read, never changed.
+#   CUDA_HOME   a CUDA 12 toolkit. Default: this environment's toolkit, otherwise the first of
+#               /usr/local/cuda-12.8, /usr/local/cuda-12.9 and /usr/local/cuda with nvcc.
+#               The system CUDA is only read, never changed.
 #   JOBS        parallel compile jobs. Default half the cores.
 set -euo pipefail
 
@@ -16,15 +18,15 @@ JOBS="${JOBS:-$(( $(nproc) / 2 ))}"
 CUDA_ARCHS="${CUDA_ARCHS:-$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d '.')}"
 
 if [ -z "${CUDA_HOME:-}" ]; then
-    for d in /usr/local/cuda-12.8 /usr/local/cuda-12.9 /usr/local/cuda; do
-        if [ -x "${d}/bin/nvcc" ]; then
+    for d in "${CONDA_PREFIX:-}" /usr/local/cuda-12.8 /usr/local/cuda-12.9 /usr/local/cuda; do
+        if [ -n "${d}" ] && [ -x "${d}/bin/nvcc" ]; then
             CUDA_HOME="${d}"
             break
         fi
     done
 fi
 if [ -z "${CUDA_HOME:-}" ] || [ ! -x "${CUDA_HOME}/bin/nvcc" ]; then
-    echo "no CUDA 12 toolkit with nvcc found, set CUDA_HOME" >&2
+    echo "no CUDA 12 toolkit with nvcc found, run through pixi run build or set CUDA_HOME" >&2
     exit 1
 fi
 NVCC_VERSION="$("${CUDA_HOME}/bin/nvcc" --version | sed -n 's/.*release \([0-9.]*\).*/\1/p')"
@@ -37,6 +39,15 @@ export CUDA_HOME
 export PATH="${CUDA_HOME}/bin:${PATH}"
 export TORCH_CUDA_ARCH_LIST="$(for a in ${CUDA_ARCHS}; do printf '%s.%s;' "${a%?}" "${a: -1}"; done | sed 's/;$//')"
 PTX="${CUDA_ARCHS##* }"
+
+# conda-forge places CUDA headers and libraries under targets/x86_64-linux
+TARGET_DIR="${CUDA_HOME}/targets/x86_64-linux"
+CMAKE_TARGET=()
+if [ -d "${TARGET_DIR}/include" ]; then
+    export CPATH="${TARGET_DIR}/include${CPATH:+:${CPATH}}"
+    export LIBRARY_PATH="${TARGET_DIR}/lib:${TARGET_DIR}/lib/stubs${LIBRARY_PATH:+:${LIBRARY_PATH}}"
+    CMAKE_TARGET=(-DCUDA_TOOLKIT_TARGET_DIR="${TARGET_DIR}")
+fi
 echo "building DGL for sm ${CUDA_ARCHS} (torch ${TORCH_CUDA_ARCH_LIST}, PTX ${PTX}) with CUDA ${NVCC_VERSION} in ${CUDA_HOME}, ${JOBS} jobs"
 
 if [ ! -d "${DGL_SRC}/.git" ]; then
@@ -53,6 +64,7 @@ cmake .. \
     -DBUILD_TYPE=release \
     -DUSE_CUDA=ON \
     -DCUDA_TOOLKIT_ROOT_DIR="${CUDA_HOME}" \
+    ${CMAKE_TARGET[@]+"${CMAKE_TARGET[@]}"} \
     -DCUDA_ARCH_NAME=Manual \
     -DCUDA_ARCH_BIN="${CUDA_ARCHS}" \
     -DCUDA_ARCH_PTX="${PTX}" \

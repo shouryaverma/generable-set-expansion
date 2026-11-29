@@ -10,6 +10,17 @@ cython = ">=0.29,<3"
 setuptools = ">=69,<76"
 wheel = "*"
 numpy = ">=1.24,<2"
+cuda-version = "12.9.*"
+cuda-nvcc = "*"
+cuda-cudart-dev = "*"
+cuda-cccl = "*"
+cuda-nvrtc-dev = "*"
+cuda-nvtx-dev = "*"
+cuda-driver-dev = "*"
+cuda-profiler-api = "*"
+libcublas-dev = "*"
+libcusparse-dev = "*"
+libcurand-dev = "*"
 
 [pypi-options]
 extra-index-urls = ["https://download.pytorch.org/whl/cu128"]
