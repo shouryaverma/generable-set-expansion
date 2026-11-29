@@ -46,7 +46,7 @@ CMAKE_TARGET=()
 if [ -d "${TARGET_DIR}/include" ]; then
     export CPATH="${TARGET_DIR}/include${CPATH:+:${CPATH}}"
     export LIBRARY_PATH="${TARGET_DIR}/lib:${TARGET_DIR}/lib/stubs${LIBRARY_PATH:+:${LIBRARY_PATH}}"
-    CMAKE_TARGET=(-DCUDA_TOOLKIT_TARGET_DIR="${TARGET_DIR}")
+    CMAKE_TARGET=(-DCUDA_TOOLKIT_TARGET_DIR="${TARGET_DIR}" -DCUDA_TOOLKIT_INCLUDE="${TARGET_DIR}/include")
 fi
 echo "building DGL for sm ${CUDA_ARCHS} (torch ${TORCH_CUDA_ARCH_LIST}, PTX ${PTX}) with CUDA ${NVCC_VERSION} in ${CUDA_HOME}, ${JOBS} jobs"
 
