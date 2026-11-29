@@ -1,0 +1,21 @@
+[workspace]
+name = "dgl_build"
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+python = "3.11.*"
+cmake = "3.31.*"
+cython = ">=0.29,<3"
+setuptools = ">=69,<76"
+wheel = "*"
+numpy = ">=1.24,<2"
+
+[pypi-options]
+extra-index-urls = ["https://download.pytorch.org/whl/cu128"]
+
+[pypi-dependencies]
+torch = "==2.7.1"
+
+[tasks]
+build = "bash build.sh"
