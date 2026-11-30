@@ -1,0 +1,13 @@
+[2026-11-29 17:33:37] (INFO) device=cuda
+[2026-11-29 17:33:37] (INFO) query budget: 0 verifier calls over 0 iterations
+[2026-11-29 17:33:37] (INFO) grid: [-3.50, 3.50] x 112 bins, cell 0.0625, |Omega*| 3072 cells, island 512 cells
+[2026-11-29 17:33:37] (INFO) domain: toy, dim 2, scale 1.0000, h 1.0000 -> 0.1000, step 0.0500
+[2026-11-29 17:33:37] (INFO) probe: travel 2.000 units, beta 0.0, gap 0.0
+[2026-11-29 17:33:37] (INFO) frontier: gamma ~ U[0, 0.5], alpha in [1, 2.000], eval at alpha 1.0
+[2026-11-29 17:33:37] (INFO) phase 1: fitting generator to pre-training data
+[2026-11-29 17:33:38] (INFO) (pretrain=00100) loss 0.00046 cov@0.01 0.0446 val 1.0000 sval 1.0000
+[2026-11-29 17:33:40] (INFO) (pretrain=00600) loss 0.00079 cov@0.01 0.0352 val 1.0000 sval 1.0000
+[2026-11-29 17:33:42] (INFO) (pretrain=01100) loss 0.00060 cov@0.01 0.0420 val 1.0000 sval 1.0000
+[2026-11-29 17:33:44] (INFO) (pretrain=01600) loss 0.00064 cov@0.01 0.0433 val 1.0000 sval 1.0000
+[2026-11-29 17:33:46] (INFO) (pretrain=01900) loss 0.00041 cov@0.01 0.0306 val 1.0000 sval 1.0000
+[2026-11-29 17:33:46] (INFO) phase 1 done: cov@0.01 0.0306 val 1.0000 sval 1.0000

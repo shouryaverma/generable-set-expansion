@@ -1,0 +1,28 @@
+[2026-11-29 16:46:33] (INFO) starting...
+[2026-11-29 16:46:33] (INFO) base model parameters: 627,970
+[2026-11-29 16:46:35] (INFO) (iter=00000) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:46:37] (INFO) (iter=00001) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:46:39] (INFO) (iter=00002) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:46:43] (INFO) (iter=00003) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:46:47] (INFO) (iter=00004) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:46:52] (INFO) (iter=00005) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:46:56] (INFO) (iter=00006) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:47:00] (INFO) (iter=00007) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:47:04] (INFO) (iter=00008) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:47:08] (INFO) (iter=00009) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:47:12] (INFO) (iter=00010) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:47:15] (INFO) (iter=00011) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:47:20] (INFO) (iter=00012) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:47:24] (INFO) (iter=00013) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:47:28] (INFO) (iter=00014) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:47:32] (INFO) (iter=00015) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:47:36] (INFO) (iter=00016) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:47:40] (INFO) (iter=00017) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:47:44] (INFO) (iter=00018) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:47:48] (INFO) (iter=00019) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:47:52] (INFO) (iter=00020) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:47:56] (INFO) (iter=00021) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:48:00] (INFO) (iter=00022) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:48:04] (INFO) (iter=00023) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:48:08] (INFO) (iter=00024) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
+[2026-11-29 16:48:13] (INFO) (iter=00025) uncertainty: 1.69, biased_valid: 1.00, max_vram: 0.42
