@@ -21,6 +21,7 @@ cuda-profiler-api = "*"
 libcublas-dev = "*"
 libcusparse-dev = "*"
 libcurand-dev = "*"
+libcusolver-dev = "*"
 
 [pypi-options]
 extra-index-urls = ["https://download.pytorch.org/whl/cu128"]

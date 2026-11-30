@@ -35,18 +35,19 @@ case "${NVCC_VERSION}" in
     *) echo "need a CUDA 12 toolkit, found ${NVCC_VERSION} in ${CUDA_HOME}" >&2; exit 1 ;;
 esac
 
-# conda-forge keeps the CUDA headers in targets/x86_64-linux/include, where FindCUDA does not look,
-# and FindCUDA clears include settings given on a fresh build folder. So the toolkit is presented in
-# the standard layout: bin, include, lib64 and nvvm as links in cuda_root.
+# conda-forge keeps the CUDA headers in targets/x86_64-linux/include. DGL's FindCUDA looks only in
+# <root>/include and torch's FindCUDAToolkit looks in <root>/targets/x86_64-linux/include, so the
+# toolkit is presented with both layouts as links in cuda_root.
 if [ ! -f "${CUDA_HOME}/include/cuda_runtime.h" ] && [ -f "${CUDA_HOME}/targets/x86_64-linux/include/cuda_runtime.h" ]; then
     ROOT="${BUILD_DIR}/cuda_root"
     rm -rf "${ROOT}"
     mkdir -p "${ROOT}"
-    ln -s "${CUDA_HOME}/bin" "${ROOT}/bin"
-    ln -s "${CUDA_HOME}/targets/x86_64-linux/include" "${ROOT}/include"
-    ln -s "${CUDA_HOME}/lib" "${ROOT}/lib64"
+    ln -sfn "${CUDA_HOME}/bin" "${ROOT}/bin"
+    ln -sfn "${CUDA_HOME}/targets/x86_64-linux/include" "${ROOT}/include"
+    ln -sfn "${CUDA_HOME}/targets" "${ROOT}/targets"
+    ln -sfn "${CUDA_HOME}/lib" "${ROOT}/lib64"
     if [ -d "${CUDA_HOME}/nvvm" ]; then
-        ln -s "${CUDA_HOME}/nvvm" "${ROOT}/nvvm"
+        ln -sfn "${CUDA_HOME}/nvvm" "${ROOT}/nvvm"
     fi
     CUDA_HOME="${ROOT}"
 fi
@@ -63,6 +64,16 @@ fi
 git -C "${DGL_SRC}" fetch origin
 git -C "${DGL_SRC}" checkout "${DGL_COMMIT}"
 git -C "${DGL_SRC}" submodule update --init --recursive
+
+# Torch's CMake looks for the NVTX3 headers only in <project>/third_party/NVTX/c/include and
+# otherwise links the old libnvToolsExt, which CUDA 12.9 no longer ships. Link the toolkit's
+# nvtx3 headers there for every project that loads torch.
+if [ -d "${CUDA_HOME}/include/nvtx3" ]; then
+    for p in "${DGL_SRC}/dgl_sparse" "${DGL_SRC}/tensoradapter/pytorch"; do
+        mkdir -p "${p}/third_party/NVTX/c/include"
+        ln -sfn "${CUDA_HOME}/include/nvtx3" "${p}/third_party/NVTX/c/include/nvtx3"
+    done
+fi
 
 rm -rf "${DGL_SRC}/build" "${DGL_SRC}/dgl_sparse/build" "${DGL_SRC}/tensoradapter/pytorch/build"
 mkdir -p "${DGL_SRC}/build"

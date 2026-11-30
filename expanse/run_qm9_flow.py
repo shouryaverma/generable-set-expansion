@@ -95,9 +95,8 @@ class FlowLoop:
         self.dom.scale = s
         levels = tuple(s * float(h) for h in a.levels.split(","))
         self.unc = VerifierPosterior(
-            in_dim=self.dom.dim, n_features=a.rff_features,
-            lengthscale=s * a.lengthscale_base, noise=a.gp_noise,
-            levels=levels, device=dev, seed=a.seed,
+            in_dim=self.dom.dim, lengthscale=s * a.lengthscale_base, noise=a.gp_noise,
+            levels=levels, device=dev,
         )
         self.li = self.unc.level_index(s * a.probe_h)
 
@@ -733,7 +732,6 @@ def build_parser():
     p.add_argument("--feat_timestep", type=float, default=0.9)
     p.add_argument("--feature_scale", type=float, default=-1.0)
     p.add_argument("--scale_samples", type=int, default=512)
-    p.add_argument("--rff_features", type=int, default=1024)
     p.add_argument("--lengthscale_base", type=float, default=1.41)
     p.add_argument("--levels", type=str,
                    default="1.729,1.266,0.956,0.717,0.476,0.176")
