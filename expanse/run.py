@@ -74,8 +74,8 @@ class DriftLoop:
         levels = tuple(s * float(h) for h in args.levels.split(","))
         ell = args.lengthscale if args.lengthscale > 0 else auto_lengthscale(self.dom)
         self.unc = VerifierPosterior(
-            in_dim=self.dom.dim, n_features=args.rff_features, lengthscale=ell,
-            noise=args.gp_noise, levels=levels, device=device, seed=args.seed,
+            in_dim=self.dom.dim, lengthscale=ell, noise=args.gp_noise, levels=levels,
+            device=device,
         )
         self.h_max = s * args.probe_h_max
         self.h_min = s * args.probe_h_min
@@ -637,7 +637,7 @@ def build_parser():
 
     # verifier posterior. Defaults match adm/uncertainty/gp.py: RBF at lengthscale
     # 0.1, gpytorch GaussianLikelihood default noise log 2, never trained.
-    p.add_argument("--rff_features", type=int, default=1024)
+
     p.add_argument("--lengthscale", type=float, default=-1.0)
     p.add_argument("--gp_noise", type=float, default=math.log(2.0))
     p.add_argument("--levels", type=str, default="1.0,0.6,0.36,0.21,0.13,0.1")

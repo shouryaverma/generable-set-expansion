@@ -32,7 +32,8 @@ from scipy.stats import ttest_ind
 
 from expanse.evaluate import (finished, run_kind, run_stats, sample_actflow, sample_density,
                             sample_drift)
-from expanse.core import build_domain, build_grid, grid_bounds
+from expanse.core import (ToyDomain, build_domain, build_grid, grid_bounds, sample_counts,
+                          support_density, support_metrics)
 
 ROOT = Path(__file__).resolve().parent.parent
 EXP = Path(os.environ.get("EXPANSE_EXP", ROOT / "experiments")).resolve()
@@ -402,20 +403,23 @@ def checkpoint_time(d, ckpt):
 
 
 def histogram(d, ckpt, alpha=1.0, n=NPTS, gap=None, nfe=None, kind=None):
-    """Sample once, cache the 2D histogram and the fraction of samples on the valid set.
-    nfe None samples a flow run at the number of steps it was trained with."""
+    """Sample once and cache the sample counts on the grid, the number of samples and the
+    fraction on the valid set. Returns the density over every sample, so mass outside the grid
+    lowers the density inside it. An entry without counts is redrawn. nfe None samples a flow
+    run at the number of steps it was trained with."""
     d = Path(d)
     args = load_args(d)
     if gap is None:
         gap = float(args.get("strait_gap", args.get("gap", 0.0)) or 0.0)
+    lo, hi, bins = grid_bounds(gap)
 
     p = cache_path(d, ckpt, alpha, n, gap, nfe)
     stamp = checkpoint_time(d, ckpt)
     if p.exists():
         z = np.load(p)
         old = float(z["mtime"]) if "mtime" in z.files else None
-        if stamp is None or old is None or abs(old - stamp) < 1.0:
-            return z["H"], float(z["sval"]), float(gap)
+        if "counts" in z.files and (stamp is None or old is None or abs(old - stamp) < 1.0):
+            return support_density(z["counts"], int(z["n"]), lo, hi), float(z["sval"]), float(gap)
 
     kind = kind or run_kind(args)
     if kind == "actflow":
@@ -424,34 +428,18 @@ def histogram(d, ckpt, alpha=1.0, n=NPTS, gap=None, nfe=None, kind=None):
         pts = sample_density(d, args, n, ckpt)
     else:
         pts = sample_drift(d, args, n, ckpt, "model", alpha)
-    pts = pts[np.isfinite(pts).all(axis=1)]
 
     _, _, V, _, _ = build_grid(gap)
-    lo, hi, bins = grid_bounds(gap)
-    H, _, _ = np.histogram2d(pts[:, 0], pts[:, 1], bins=bins, density=True,
-                             range=[[lo, hi], [lo, hi]])
-    span = hi - lo
-    inside = (pts >= lo).all(axis=1) & (pts <= hi).all(axis=1)
-    ix = np.clip(((pts[:, 0] - lo) / span * bins).astype(np.int64), 0, bins - 1)
-    iy = np.clip(((pts[:, 1] - lo) / span * bins).astype(np.int64), 0, bins - 1)
-    sval = float(np.where(inside, V[ix, iy], False).sum()) / max(len(pts), 1)
-
+    counts, m, sval = sample_counts(pts, V, lo, hi, bins)
     HCACHE.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(p, H=H, sval=sval, mtime=-1.0 if stamp is None else stamp)
-    return H, sval, float(gap)
+    np.savez_compressed(p, counts=counts, n=m, sval=sval, mtime=-1.0 if stamp is None else stamp)
+    return support_density(counts, m, lo, hi), sval, float(gap)
 
 
 def metrics(d, ckpt, tau, alpha=1.0, n=NPTS, gap=None, nfe=None, kind=None):
     H, sval, gap = histogram(d, ckpt, alpha, n, gap, nfe, kind)
     _, _, V, island, main = build_grid(gap)
-    sup = H >= tau
-    return {
-        "cov": float((sup & V).sum() / max(V.sum(), 1)),
-        "val": float((sup & V).sum() / max(sup.sum(), 1)),
-        "main": float((sup & main).sum() / max(main.sum(), 1)),
-        "island": float((sup & island).sum() / max(island.sum(), 1)),
-        "sample_val": sval,
-    }
+    return support_metrics(H, sval, V, island, main, tau)
 
 
 def group_stats(dirs, gap, tau=TAU, alpha=1.0, n=NPTS, nfe=None, kind=None):
@@ -539,12 +527,8 @@ def island_queries(d, gap=2.0):
             return z["n"]
     if stamp is None:
         return np.nan
-    P = torch.load(d / "checkpoints" / "last.pt", map_location="cpu")["D_pos"]
-    if len(P) == 0:
-        n = 0
-    else:
-        x, y = P[:, 0] + 0.5, P[:, 1]
-        n = int(((x >= -1) & (x <= 1) & (y >= 2 + gap) & (y <= 3 + gap)).sum())
+    P = torch.load(d / "checkpoints" / "last.pt", map_location="cpu", weights_only=False)["D_pos"]
+    n = int(ToyDomain(gap).in_component(P).sum())
     HCACHE.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps({"n": n, "mtime": stamp}))
     return n

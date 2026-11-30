@@ -3,15 +3,12 @@ import re
 import sys
 from pathlib import Path
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import yaml
 
-from expanse.core import THRESH, auto_lengthscale, build_domain, build_grid, grid_bounds, score
-from expanse.core import DriftGenerator, VerifierPosterior
+from expanse.core import build_domain, build_grid, grid_bounds, score
+from expanse.core import DriftGenerator
 
 ROOT = Path(__file__).resolve().parent.parent
 EXP = ROOT / "experiments"
@@ -221,106 +218,6 @@ def table(groups, tau, alpha, n, weights, ckpt, gap):
               f"{(mean_std(hits) if np.isfinite(hits).any() else 'n/a'):>14s} "
               f"{len(found):>3d}/{len(first):<2d} {med:9d}  {np.round(isl, 1).tolist()}")
 
-
-# ---------------------------------------------------------------------------
-# Certified reach diagnostic
-# ---------------------------------------------------------------------------
-
-def certified_reach(mu, coords, S0, L, eps, H, h_thresh=0.5, chunk=512):
-    S = S0.copy()
-    front = S0.copy()
-    N = len(coords)
-    for _ in range(H):
-        idx = np.flatnonzero(front)
-        if len(idx) == 0:
-            break
-        margin = mu[idx] - h_thresh - eps
-        keep = margin > 0
-        if not keep.any():
-            break
-        src = torch.tensor(coords[idx[keep]], dtype=torch.float32)
-        radii = torch.tensor(margin[keep] / L, dtype=torch.float32)
-        hit = np.zeros_like(S)
-        for a in range(0, N, chunk):
-            b = min(a + chunk, N)
-            d = torch.cdist(torch.tensor(coords[a:b], dtype=torch.float32), src)
-            hit[a:b] = (d <= radii.unsqueeze(0)).any(dim=1).numpy()
-        front = hit & ~S
-        if not front.any():
-            break
-        S = S | hit
-    return S
-
-
-def reach(dirs, eps, H, tau, n, alpha):
-    print(f"{'run':30s}  {'gap':>4s}  {'H':>4s}  {'L':>7s}  {'|S0|':>6s}  "
-          f"{'|R^H|':>6s}  {'|Omega^tau|':>11s}  {'R in Omega':>10s}  {'cov':>6s}")
-    for d in dirs:
-        d = Path(d)
-        try:
-            args = yaml.safe_load(open(d / "args.yaml"))
-            gap = float(args.get("gap", 0.0))
-            steps = int(H if H is not None else args["probe_steps"])
-
-            X, Y, V, island, connected = build_grid(gap)
-            lo, hi, bins = grid_bounds(gap)
-            coords = np.stack([X.ravel(), Y.ravel()], -1).astype(np.float32)
-
-            dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-            blob = torch.load(d / "checkpoints" / "last.pt", map_location=dev, weights_only=False)
-            dom = build_domain(args, dev)
-            sc = dom.scale
-            levels = tuple(sc * float(h) for h in args["levels"].split(","))
-            ell = args["lengthscale"] if args["lengthscale"] > 0 else auto_lengthscale(dom)
-            unc = VerifierPosterior(
-                in_dim=dom.dim, n_features=args["rff_features"], lengthscale=ell,
-                noise=args["gp_noise"], levels=levels, device=dev, seed=args["seed"],
-            )
-            unc.load(blob["unc"])
-            li = unc.level_index(sc * args["probe_h_min"])
-
-            g = torch.tensor(coords, device=dev)
-            with torch.no_grad():
-                mu = unc.mean(g, li).cpu().numpy()
-            with torch.enable_grad():
-                gx = g.detach().requires_grad_(True)
-                s = unc.mean(gx, li).sum()
-                (grad,) = torch.autograd.grad(s, gx)
-            L = max(float(grad.norm(dim=-1).max().item()), 1e-6)
-
-            pts0 = sample_drift(d, args, n, "pretrained.pt", "model", 1.0)
-            H0, _, _ = np.histogram2d(pts0[:, 0], pts0[:, 1], bins=bins, density=True,
-                                      range=[[lo, hi], [lo, hi]])
-            S0 = ((H0 >= tau) & V).ravel()
-
-            R = certified_reach(mu, coords, S0, L, eps, steps)
-
-            pts = sample_drift(d, args, n, "last.pt", "model", alpha)
-            m = score(pts, V, island, connected, lo, hi, bins, thresh=tau)
-            HT, _, _ = np.histogram2d(pts[:, 0], pts[:, 1], bins=bins, density=True,
-                                      range=[[lo, hi], [lo, hi]])
-            sup = (HT >= tau).ravel()
-
-            inside = float((R & sup).sum() / max(R.sum(), 1))
-            print(f"{d.name:30s}  {gap:4.1f}  {steps:4d}  {L:7.3f}  {int(S0.sum()):6d}  "
-                  f"{int(R.sum()):6d}  {int((sup & V.ravel()).sum()):11d}  "
-                  f"{inside:10.4f}  {m['cov']:6.4f}")
-
-            fig, ax = plt.subplots(1, 3, figsize=(9, 3), constrained_layout=True)
-            for k, (img, title) in enumerate([
-                (S0.reshape(bins, bins), "S_0"),
-                (R.reshape(bins, bins), f"certified R_eps^{steps}"),
-                (sup.reshape(bins, bins), f"achieved Omega^{tau}"),
-            ]):
-                ax[k].imshow(img.T, extent=(lo, hi, lo, hi), origin="lower", cmap="binary")
-                ax[k].contour(X, Y, V, levels=[0.5], colors="black", alpha=0.3)
-                ax[k].set_title(title)
-            fig.savefig(d / "reach.png", dpi=150)
-            plt.close(fig)
-            np.savez(d / "reach.npz", S0=S0, R=R, sup=sup, V=V.ravel(), mu=mu, L=L)
-        except Exception as e:
-            print(f"{d.name:30s}  FAILED: {type(e).__name__}: {e}")
-
 # ---------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------
@@ -352,21 +249,11 @@ def main():
     t.add_argument("--gap", type=float, default=None)
     t.add_argument("groups", nargs="+")
 
-    r = sub.add_parser("reach")
-    r.add_argument("--eps", type=float, default=0.05)
-    r.add_argument("--H", type=int, default=None)
-    r.add_argument("--tau", type=float, default=THRESH)
-    r.add_argument("--n", type=int, default=200_000)
-    r.add_argument("--alpha", type=float, default=1.0)
-    r.add_argument("dirs", nargs="+")
-
     a = p.parse_args()
     if a.cmd == "coverage":
         print_coverage(a.dirs, a.n, a.ckpt, a.weights, a.tau, a.alpha, a.gap)
-    elif a.cmd == "table":
-        table(a.groups, a.tau, a.alpha, a.n, a.weights, a.ckpt, a.gap)
     else:
-        reach(a.dirs, a.eps, a.H, a.tau, a.n, a.alpha)
+        table(a.groups, a.tau, a.alpha, a.n, a.weights, a.ckpt, a.gap)
 
 if __name__ == "__main__":
     main()

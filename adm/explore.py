@@ -162,12 +162,10 @@ class ExploreLoop(Generic[D]):
         if config.occupancy_probe:
             self.occupancy = VerifierPosterior(
                 in_dim=2,
-                n_features=1024,
                 lengthscale=0.1,
                 noise=math.log(2.0),
                 levels=(1.0, 0.6, 0.36, 0.21, 0.13, 0.1),
                 device=problem_setup.base_model.device,
-                seed=config.seed or 0,
             )
         self.archive = torch.zeros(0, 2, device=problem_setup.base_model.device)
         self._timings = {}
@@ -339,7 +337,7 @@ class ExploreLoop(Generic[D]):
                 batch = Batch.from_sample(sample)
                 if probing:
                     c = self.config
-                    x0 = batch.samples.data.to(self.occupancy.Omega.device)
+                    x0 = batch.samples.data.to(self.occupancy.X.device)
                     anchor = x0
                     if c.probe_beta > 0:
                         anchor = self.env.batch_sample(

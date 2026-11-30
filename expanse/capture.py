@@ -69,8 +69,7 @@ def load_state(d, ckpt, dev):
         levels = tuple(sc * float(h) for h in args["levels"].split(","))
         ell = args["lengthscale"] if args["lengthscale"] > 0 else auto_lengthscale(dom)
         unc = VerifierPosterior(
-            in_dim=dom.dim, n_features=args["rff_features"], lengthscale=ell,
-            noise=args["gp_noise"], levels=levels, device=dev, seed=args["seed"],
+            in_dim=dom.dim, lengthscale=ell, noise=args["gp_noise"], levels=levels, device=dev,
         )
         unc.load(blob["unc"])
 

@@ -274,41 +274,38 @@ def priming_loss(
 # ---------------------------------------------------------------------------
 
 class VerifierPosterior(nn.Module):
+    """Kernel posterior of the verifier labels over every past query, at a ladder of bandwidths.
+
+    At level h the kernel is k(x, x') = exp(-|x - x'|^2 / (2 L_h^2)) with L_h^2 = ell^2 + 2 h^2.
+    With S(x) = sum_i k(x, x_i), the variance is noise / (noise + S(x)) and the mean is
+    sum_i k(x, x_i) y_i / (noise + S(x)). Far from every query the variance is 1 and the mean 0
+    at every bandwidth and for any number of queries, so the occupancy signal has no capacity
+    limit. An evaluation costs time linear in the number of queries."""
 
     GPYTORCH_DEFAULT_NOISE = math.log(2.0)
 
     def __init__(
         self,
         in_dim: int = 2,
-        n_features: int = 1024,
         lengthscale: float = 0.1,
         noise: float = GPYTORCH_DEFAULT_NOISE,
         levels=(1.0, 0.6, 0.36, 0.21, 0.13, 0.1),
         device=None,
-        seed: int = 0,
+        chunk: int = 4096,
     ):
         super().__init__()
-        self.p = int(n_features)
         self.noise = float(noise)
         self.ell = float(lengthscale)
         self.levels = tuple(sorted((float(h) for h in levels), reverse=True))
-        self.n_obs = 0
-
-        g = torch.Generator().manual_seed(seed)
-        Omega = torch.randn(in_dim, self.p, generator=g)
-        b = 2.0 * math.pi * torch.rand(self.p, generator=g)
-        self.register_buffer("Omega", Omega.to(device))
-        self.register_buffer("b", b.to(device))
-
+        self.chunk = int(chunk)
         L_h = torch.tensor([math.sqrt(self.ell ** 2 + 2.0 * h ** 2) for h in self.levels])
         self.register_buffer("L_h", L_h.to(device))
+        self.register_buffer("X", torch.zeros(0, in_dim, device=device))
+        self.register_buffer("y", torch.zeros(0, device=device))
 
-        n_l = len(self.levels)
-        eye = torch.eye(self.p, device=device)
-        self.register_buffer("A", self.noise * eye.unsqueeze(0).repeat(n_l, 1, 1))
-        self.register_buffer("chol", torch.linalg.cholesky(self.A))
-        self.register_buffer("rhs", torch.zeros(n_l, self.p, 1, device=device))
-        self.register_buffer("m", torch.zeros(n_l, self.p, 1, device=device))
+    @property
+    def n_obs(self) -> int:
+        return len(self.X)
 
     def level_index(self, h: float) -> int:
         lh = math.log(max(float(h), 1e-6))
@@ -317,68 +314,60 @@ class VerifierPosterior(nn.Module):
             key=lambda i: abs(math.log(self.levels[i]) - lh),
         )
 
-    def phi(self, x: torch.Tensor, li: int) -> torch.Tensor:
-        W = self.Omega / self.L_h[li]
-        return math.sqrt(2.0 / self.p) * torch.cos(x @ W + self.b)
-
     @torch.no_grad()
     def update(self, x: torch.Tensor, y: torch.Tensor):
-        x = x.to(self.Omega.device)
-        t = y.to(self.Omega.dtype).view(-1, 1).to(self.Omega.device)
-        for li in range(len(self.levels)):
-            f = self.phi(x, li)
-            self.A[li] += f.T @ f
-            self.rhs[li] += f.T @ t
-        jitter = 1e-6 * torch.eye(self.p, device=self.A.device)
-        self.chol = torch.linalg.cholesky(self.A + jitter)
-        self.m = torch.cholesky_solve(self.rhs, self.chol)
-        self.n_obs += len(x)
+        self.X = torch.cat([self.X, x.detach().to(self.X)], 0)
+        self.y = torch.cat([self.y, y.detach().to(self.y).reshape(-1)], 0)
+
+    def terms(self, x: torch.Tensor, li: int):
+        """log S(x) and the kernel-weighted mean of the labels at level li, in chunks of x."""
+        if self.n_obs == 0:
+            return (torch.full((len(x),), -math.inf, device=x.device),
+                    torch.zeros(len(x), device=x.device))
+        two_l2 = 2.0 * self.L_h[li] ** 2
+        sq = self.X.pow(2).sum(-1)
+        lse, ybar = [], []
+        for a in range(0, len(x), self.chunk):
+            xb = x[a:a + self.chunk]
+            d2 = (xb.pow(2).sum(-1, keepdim=True) + sq - 2.0 * xb @ self.X.T).clamp_min(0.0)
+            logk = -d2 / two_l2
+            lse.append(torch.logsumexp(logk, dim=1))
+            ybar.append(torch.softmax(logk, dim=1) @ self.y)
+        return torch.cat(lse), torch.cat(ybar)
 
     def variance(self, x: torch.Tensor, li: int) -> torch.Tensor:
-        f = self.phi(x, li)
-        v = torch.cholesky_solve(f.T, self.chol[li])
-        return self.noise * (f * v.T).sum(-1)
+        lse, _ = self.terms(x, li)
+        return torch.sigmoid(math.log(self.noise) - lse)
 
     def mean(self, x: torch.Tensor, li: int) -> torch.Tensor:
-        return (self.phi(x, li) @ self.m[li]).squeeze(-1)
+        lse, ybar = self.terms(x, li)
+        return torch.sigmoid(lse - math.log(self.noise)) * ybar
 
-    def variance_grad(self, x: torch.Tensor, li: int, detach: bool = True) -> torch.Tensor:
-        if not detach:
-            return self.variance(x, li)
+    def variance_grad(self, x: torch.Tensor, li: int) -> torch.Tensor:
         with torch.enable_grad():
             xr = x.detach().requires_grad_(True)
-            s = self.variance(xr, li).sum()
-            (g,) = torch.autograd.grad(s, xr)
+            (g,) = torch.autograd.grad(self.variance(xr, li).sum(), xr)
         return g.detach()
 
     def state(self) -> dict:
         return {
-            "A": self.A.detach().cpu(),
-            "rhs": self.rhs.detach().cpu(),
-            "Omega": self.Omega.detach().cpu(),
-            "b": self.b.detach().cpu(),
+            "X": self.X.detach().cpu(),
+            "y": self.y.detach().cpu(),
             "L_h": self.L_h.detach().cpu(),
             "levels": self.levels,
             "noise": self.noise,
             "ell": self.ell,
-            "n_obs": self.n_obs,
         }
 
     @torch.no_grad()
     def load(self, st: dict):
-        dev = self.Omega.device
-        self.A.copy_(st["A"].to(dev))
-        self.rhs.copy_(st["rhs"].to(dev))
-        self.Omega.copy_(st["Omega"].to(dev))
-        self.b.copy_(st["b"].to(dev))
+        dev = self.L_h.device
+        self.X = st["X"].to(dev)
+        self.y = st["y"].to(dev)
         self.L_h.copy_(st["L_h"].to(dev))
         self.levels = tuple(st["levels"])
         self.noise = float(st["noise"])
         self.ell = float(st["ell"])
-        self.n_obs = int(st["n_obs"])
-        jitter = 1e-6 * torch.eye(self.p, device=dev)
-        self.chol = torch.linalg.cholesky(self.A + jitter)
-        self.m = torch.cholesky_solve(self.rhs, self.chol)
 
 
 # ---------------------------------------------------------------------------
@@ -554,29 +543,43 @@ def build_grid(gap):
     return X, Y, V, island & V, V & ~island
 
 
-def score(points, V, island, main, lo, hi, bins, thresh=THRESH):
+def sample_counts(points, V, lo, hi, bins):
+    """Counts of the finite samples on the grid, their number, and the fraction of them on the
+    valid set."""
     points = points[np.isfinite(points).all(axis=1)]
-    if len(points) == 0:
-        return {"cov": 0.0, "val": 0.0, "main": 0.0, "island": 0.0, "sample_val": 0.0}
-    H, _, _ = np.histogram2d(
-        points[:, 0], points[:, 1], bins=bins, density=True,
-        range=[[lo, hi], [lo, hi]],
+    counts, _, _ = np.histogram2d(
+        points[:, 0], points[:, 1], bins=bins, range=[[lo, hi], [lo, hi]],
     )
-    sup = H >= thresh
-
+    if len(points) == 0:
+        return counts, 0, 0.0
     span = hi - lo
     inside = (points >= lo).all(axis=1) & (points <= hi).all(axis=1)
     ix = np.clip(((points[:, 0] - lo) / span * bins).astype(np.int64), 0, bins - 1)
     iy = np.clip(((points[:, 1] - lo) / span * bins).astype(np.int64), 0, bins - 1)
-    sample_val = float(np.where(inside, V[ix, iy], False).sum()) / len(points)
+    sval = float(np.where(inside, V[ix, iy], False).sum()) / len(points)
+    return counts, len(points), sval
 
+
+def support_density(counts, n, lo, hi):
+    """Density on the grid over all n samples, so mass outside the grid lowers it."""
+    cell = (hi - lo) / counts.shape[0]
+    return counts / (max(n, 1) * cell * cell)
+
+
+def support_metrics(H, sval, V, island, main, thresh=THRESH):
+    sup = H >= thresh
     return {
         "cov": float((sup & V).sum() / max(V.sum(), 1)),
         "val": float((sup & V).sum() / max(sup.sum(), 1)),
         "main": float((sup & main).sum() / max(main.sum(), 1)),
         "island": float((sup & island).sum() / max(island.sum(), 1)),
-        "sample_val": sample_val,
+        "sample_val": sval,
     }
+
+
+def score(points, V, island, main, lo, hi, bins, thresh=THRESH):
+    counts, n, sval = sample_counts(points, V, lo, hi, bins)
+    return support_metrics(support_density(counts, n, lo, hi), sval, V, island, main, thresh)
 
 
 def _get(args, key, default=None):
