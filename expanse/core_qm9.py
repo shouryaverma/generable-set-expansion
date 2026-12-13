@@ -17,9 +17,9 @@ from adm.uncertainty import FlowFeatureExtractor
 from diffusiongym import construct_env
 from diffusiongym.molecules import DDGraph, QM9BaseModel
 from diffusiongym.rewards import DummyReward
+from expanse.core import query_score
 
 FEAT_DIM = 256
-TOY_DIAMETER = 2.0 * 3.5 * math.sqrt(2.0)
 
 
 # ---------------------------------------------------------------------------
@@ -38,11 +38,14 @@ def flatten_batch(x, n, m_upper):
 
 def unflatten_into(x, vec, n, m_upper):
     B = len(x)
+    g = x.graph
+    dx, da, dc, de = (g.ndata["x_t"].shape[-1], g.ndata["a_t"].shape[-1],
+                      g.ndata["c_t"].shape[-1], g.edata["e_t"].shape[-1])
     i = 0
-    xs = vec[:, i:i + n * 3].reshape(B * n, 3); i += n * 3
-    a = vec[:, i:i + n * 5].reshape(B * n, 5); i += n * 5
-    c = vec[:, i:i + n * 6].reshape(B * n, 6); i += n * 6
-    e = vec[:, i:i + m_upper * 5].reshape(B * m_upper, 5)
+    xs = vec[:, i:i + n * dx].reshape(B * n, dx); i += n * dx
+    a = vec[:, i:i + n * da].reshape(B * n, da); i += n * da
+    c = vec[:, i:i + n * dc].reshape(B * n, dc); i += n * dc
+    e = vec[:, i:i + m_upper * de].reshape(B * m_upper, de)
 
     out = x.__class__(x.graph.clone(), x.ue_mask, x.n_idx, x.e_idx)
     g = out.graph
@@ -234,14 +237,10 @@ class QM9Domain:
 
     CLUSTER_TAUS = (0.15, 0.2, 0.3, 0.4, 0.5)
 
-    def __init__(self, device, feat_timestep=0.9, geometry_opt="mmff",
-                 cluster_tau=0.85, n_ref=1000):
+    def __init__(self, device, feat_timestep=0.9, geometry_opt="mmff"):
         self.dev = device
         self.setup = QM9ProblemSetup({"mol_geometry_opt": geometry_opt}, device=device)
         self.base = self.setup.base_model
-        self.cluster_tau = float(cluster_tau)
-        self.n_ref = int(n_ref)
-        self._ref = None
 
         frozen = copy.deepcopy(self.base)
         frozen.model.eval()
@@ -413,53 +412,52 @@ class QM9Domain:
 # Probe
 # ---------------------------------------------------------------------------
 
-def frontier_probe_qm9(
-    loop,
-    n: int,
-    steps: int,
-    step_size: float,
-    seed_h: float,
-    beta: float = 0.0,
-    h_max: float = 1.0,
-    h_min: float = 0.1,
-    anchor_n: int = 512,
-    alpha: float = 1.0,
-    n_atoms=None,
-    record: dict = None,
-):
-    """Ascend the acquisition in the generator's latent space.
+def probe_chunk_qm9(loop, n, steps, step_size, seed_h, h_max=1.0, h_min=0.1, alpha=1.0,
+                    n_atoms=None, select=False, record=None):
+    """Ascend the posterior variance in the generator's latent space for n queries that share
+    an atom count, and pick the query.
 
-    `seed_h` and `step_size` are both per-coordinate in the block-normalized
-    latent metric, so reach c*seed_h + steps*step_size is dimension-free and
-    comparable across design spaces. The objective is evaluated on the same
-    expand_nfe decode the verifier labels.
+    seed_h and step_size are per coordinate in the block-normalized latent metric, so the reach
+    sqrt(dim) * (seed_h + steps * step_size) is comparable across design spaces. The variance is
+    evaluated on the features of the same expand_nfe decode the verifier labels. The ascent
+    direction is the gradient of minus the log kernel mass, which has the direction of the
+    variance gradient and does not vanish where the variance saturates. Without select the
+    query is the end of the path. With select it is the point on the path, seed included, whose
+    decode has the largest query_score at bandwidth h_min. record receives the mean number of
+    steps to the query times step_size, and the fraction of queries at their seed.
     """
-    dom, gen, unc = loop.dom, loop.gen, loop.unc
-    dev = loop.dev
+    dom, gen, unc, dev = loop.dom, loop.gen, loop.unc, loop.dev
     nfe = loop.a.expand_nfe
 
     x0, kw = gen.sample_prior(n, n_atoms=n_atoms)
     nn_, m_upper = batch_shape(x0)
-    sl = block_slices(nn_, m_upper)
-
-    v0 = flatten_batch(x0, nn_, m_upper)
+    sl = loop.slices(x0)
+    v0 = loop.flatten(x0)
     w = block_rms(v0, sl)
     z = apply_block_scale(v0, sl, w)
-    z = z + seed_h * torch.randn_like(z)
+    z = (z + seed_h * torch.randn_like(z)).detach()
+    step_abs = step_size * math.sqrt(z.shape[1])
 
-    dim_scale = math.sqrt(z.shape[1])
-    step_abs = step_size * dim_scale
+    def decode(zz):
+        return unflatten_into(x0, apply_block_scale(zz, sl, w, invert=True), nn_, m_upper)
 
-    if record is not None:
-        record["seed_z"] = z.detach().clone()
-        record["reach"] = dim_scale * (seed_h + steps * step_size)
+    def features_of(zz):
+        xq = decode(zz)
+        gen._set_film(alpha, xq.n_idx, dev)
+        try:
+            out = loop.base_forward_nfe(xq, kw, nfe, alpha)
+            return dom.features(out, **kw)
+        finally:
+            gen._clear_film()
 
-    anchors = loop.pos_f
-    use_acq = unc.n_obs > 0
-    if steps <= 0 or not (use_acq or beta > 0):
-        xq = unflatten_into(x0, apply_block_scale(z, sl, w, invert=True),
-                            nn_, m_upper)
-        return xq, kw
+    if steps <= 0 or unc.n_obs == 0:
+        if record is not None:
+            record["travel"], record["at_seed"] = 0.0, 1.0
+        return decode(z), kw
+
+    li_q = unc.level_index(dom.scale * h_min)
+    best, best_s = None, None
+    best_k = torch.zeros(len(z), device=z.device)
 
     lo, hi = math.log(max(h_min, 1e-6)), math.log(max(h_max, 1e-6))
     for k in range(steps):
@@ -467,27 +465,70 @@ def frontier_probe_qm9(
         li = unc.level_index(dom.scale * h)
 
         zr = z.detach().requires_grad_(True)
-        xq = unflatten_into(x0, apply_block_scale(zr, sl, w, invert=True),
-                            nn_, m_upper)
-        gen._set_film(alpha, xq.n_idx, dev)
-        try:
-            out = loop.base_forward_nfe(xq, kw, nfe, alpha)
-            f = dom.features(out, **kw)
-        finally:
-            gen._clear_film()
+        f = features_of(zr)
 
-        with torch.no_grad():
-            s = unc.variance(f, li).mean().clamp_min(1e-12)
-        obj = unc.variance(f, li).sum() / s
+        if select:
+            s_k = query_score(unc, f.detach(), li_q)
+            if best is None:
+                best, best_s = z.clone(), s_k
+            else:
+                up = s_k > best_s
+                best = torch.where(up[:, None], z, best)
+                best_s = torch.where(up, s_k, best_s)
+                best_k = torch.where(up, torch.full_like(best_k, float(k)), best_k)
 
-        if beta > 0 and len(anchors):
-            d2 = torch.cdist(f, anchors) ** 2
-            obj = obj + (beta / (h * h)) * torch.logsumexp(
-                -d2 / (2.0 * h * h * dom.scale * dom.scale), dim=1).sum()
-
-        (g,) = torch.autograd.grad(obj, zr)
+        lse, _ = unc.terms(f, li)
+        (g,) = torch.autograd.grad(-lse.sum(), zr)
         g = g / g.norm(dim=-1, keepdim=True).clamp_min(1e-8)
         z = (zr + step_abs * g).detach()
 
-    xq = unflatten_into(x0, apply_block_scale(z, sl, w, invert=True), nn_, m_upper)
-    return xq, kw
+    if select:
+        with torch.no_grad():
+            s_k = query_score(unc, features_of(z), li_q)
+        up = s_k > best_s
+        best = torch.where(up[:, None], z, best)
+        best_k = torch.where(up, torch.full_like(best_k, float(steps)), best_k)
+        z = best
+    else:
+        best_k = torch.full_like(best_k, float(steps))
+
+    if record is not None:
+        record["travel"] = float(best_k.mean()) * step_size
+        record["at_seed"] = float((best_k == 0).float().mean())
+    return decode(z), kw
+
+
+def frontier_probe_qm9(loop, n, steps, step_size, seed_h, h_max=1.0, h_min=0.1, alpha=1.0,
+                       n_atoms=None, select=False, record=None, chunk=32):
+    """The round's queries, probed one atom count at a time in chunks of at most chunk queries.
+    n_atoms holds one count per query, and the queries of each distinct count form a group.
+    chunk is a number or a function of the atom count. The gradient is normalized per query, so
+    chunks are independent. Only the block scale of the prior is estimated per chunk. Chunking
+    bounds the memory of the backward pass through the decode."""
+    counts = n_atoms.detach().cpu()
+    size_of = chunk if callable(chunk) else (lambda k: chunk)
+    outs, kws, recs = [], [], []
+    for k in torch.unique(counts).tolist():
+        total = int((counts == k).sum())
+        size = max(1, int(size_of(k)))
+        for lo in range(0, total, size):
+            m = min(size, total - lo)
+            rec = {}
+            na = torch.full((m,), int(k), dtype=torch.long, device=loop.dev)
+            x, kw = probe_chunk_qm9(loop, m, steps, step_size, seed_h, h_max, h_min, alpha, na,
+                                    select, rec)
+            outs.append(x)
+            kws.append(kw)
+            recs.append((m, rec))
+
+    if record is not None:
+        for key in ("travel", "at_seed"):
+            record[key] = sum(m * r[key] for m, r in recs) / n
+    if len(outs) == 1:
+        return outs[0], kws[0]
+
+    items = [x.to("cpu")[i] for x in outs for i in range(len(x))]
+    merged = type(outs[0]).collate(items).to(loop.dev)
+    kw = {k: (torch.cat([d[k] for d in kws]) if torch.is_tensor(kws[0][k]) and kws[0][k].dim() > 0
+              else kws[0][k]) for k in kws[0]}
+    return merged, kw

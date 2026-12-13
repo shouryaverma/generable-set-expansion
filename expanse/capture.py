@@ -12,31 +12,27 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-import torch.nn.functional as F
 import yaml
 
 from matplotlib.colors import ListedColormap
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
-from expanse.core import CELL, auto_lengthscale, build_domain, build_grid, grid_bounds
+from expanse.core import (auto_lengthscale, build_domain, build_grid, frontier_probe, grid_bounds,
+                          sample_counts, support_density)
 from expanse.core import DriftGenerator, VerifierPosterior
 
 ROOT = Path(__file__).resolve().parent.parent
 EXP = Path(os.environ.get("EXPANSE_EXP", ROOT / "experiments")).resolve()
 LOGS = Path(os.environ.get("EXPANSE_LOGS", ROOT / "logs")).resolve()
 FIGS = Path(os.environ.get("EXPANSE_FIG", ROOT / "figures")).resolve()
-MARGIN = 1.5 * CELL
 
 ITER = re.compile(r"\(iter=(\d+)\) (.*)")
 PAIR = re.compile(r"([A-Za-z_0-9@.]+): (-?[0-9.]+(?:e[-+]?[0-9]+)?|nan)")
 
-FIELDS = ["run", "gap", "seed", "ckpt", "iter", "rho", "sigma0", "beta", "B",
-          "p_exact", "p_exact_se", "p_seed_in_C", "upper_thm34",
-          "lower_field", "lower_traj", "best_angle", "best_c",
-          "violations", "hits_certified_frac",
-          "align_hit_q10", "align_hit_q50", "align_hit_q90",
-          "round_lb_field", "round_exact", "round_ub",
+FIELDS = ["run", "gap", "seed", "ckpt", "iter", "cap", "sigma0", "select", "B",
+          "p_exact", "p_exact_se", "p_seed_in_C", "upper_path", "upper_cap", "violations",
+          "travel_q50", "travel_q90", "travel_hit_q50", "at_seed",
           "pred_hits_per_round", "obs_hits_per_round"]
 
 
@@ -49,11 +45,6 @@ def emit(msg):
 
 def load_state(d, ckpt, dev):
     args = yaml.safe_load(open(d / "args.yaml"))
-    if args.get("probe_mode", "occupancy") != "occupancy":
-        raise ValueError("capture analysis needs probe_mode=occupancy")
-    if float(args.get("probe_noise", 0.0)) > 0:
-        raise ValueError("capture analysis needs probe_noise=0 (deterministic flow)")
-
     dom = build_domain(args, dev)
     sc = dom.scale
     gen = DriftGenerator(
@@ -72,6 +63,9 @@ def load_state(d, ckpt, dev):
             in_dim=dom.dim, lengthscale=ell, noise=args["gp_noise"], levels=levels, device=dev,
         )
         unc.load(blob["unc"])
+    mode = args.get("probe_mode", "occupancy")
+    if mode == "knn_novelty" and unc is None:
+        raise ValueError("knn_novelty replays its archive from the posterior queries")
 
     seed_h = args.get("probe_seed_h", -1.0)
     if seed_h is None or seed_h < 0:
@@ -79,94 +73,54 @@ def load_state(d, ckpt, dev):
     cfg = {
         "steps": int(args["probe_steps"]),
         "step": sc * float(args["probe_step"]),
+        "noise": float(args.get("probe_noise", 0.0)),
         "beta": float(args["probe_beta"]),
         "h_max": sc * float(args["probe_h_max"]),
         "h_min": sc * float(args["probe_h_min"]),
         "seed_h": sc * float(seed_h),
+        "mode": mode,
+        "knn": int(args.get("knn", 15)),
+        "select": bool(args.get("probe_select", False)),
         "anchor_n": int(args.get("anchor_n", 512)),
         "B": int(args["samples_per_iter"]),
         "num_iters": int(args["num_iters"]),
         "gap": float(args.get("gap", 0.0)),
         "seed": int(args.get("seed", -1)),
     }
-    cfg["rho"] = cfg["steps"] * cfg["step"]
+    cfg["cap"] = cfg["steps"] * cfg["step"]
     return dom, gen, unc, cfg
 
 
-def schedule(cfg):
-    lo = math.log(max(cfg["h_min"], 1e-6))
-    hi = math.log(max(cfg["h_max"], 1e-6))
-    K = cfg["steps"]
-    return [math.exp(hi + (lo - hi) * (k / max(K - 1, 1))) for k in range(K)]
+def probe_batches(gen, unc, cfg, dom, x0, seed_h, chunk=8192):
+    """The training probe on the samples x0, in batches that bound the memory of the posterior
+    gradient. The projection the probe applies to its seed and after every step records the
+    path, so the probe runs exactly as in training. Returns the queries, the seeds and the path
+    length from each seed to its query, taken at the first point on the path equal to the query."""
+    with torch.no_grad():
+        anchor = gen.sample(cfg["anchor_n"], alpha=1.0, device=x0.device)
+    archive = None if unc is None else unc.X
+    out = ([], [], [])
+    for a in range(0, len(x0), chunk):
+        pts = []
 
+        def project(z):
+            z = dom.project(z)
+            pts.append(z)
+            return z
 
-def unit_direction(x, h, unc, anchor, beta, chunk=8192):
-    use_acq = unc is not None and unc.n_obs > 0
-    li, s = None, None
-    if use_acq:
-        li = unc.level_index(h)
-        with torch.no_grad():
-            s = unc.variance(anchor, li).mean().clamp_min(1e-12)
-    out = []
-    for a in range(0, len(x), chunk):
-        xb = x[a:a + chunk]
-        v_plus = None
-        if beta > 0:
-            with torch.no_grad():
-                d2 = torch.cdist(xb, anchor) ** 2
-                w = torch.softmax(-d2 / (2.0 * h * h), dim=1)
-                v_plus = w @ anchor - xb
-        if use_acq:
-            g = unc.variance_grad(xb, li) / s
-            d = g if v_plus is None else v_plus + (h * h / beta) * g
-        else:
-            d = v_plus
-        if d is None:
-            d = torch.zeros_like(xb)
-        out.append(d / d.norm(dim=-1, keepdim=True).clamp_min(1e-8))
-    return torch.cat(out, 0)
-
-
-def flow(x0, cfg, unc, anchor, project):
-    x = x0.clone()
-    units = []
-    for h in schedule(cfg):
-        u = unit_direction(x, h, unc, anchor, cfg["beta"])
-        x = project(x + cfg["step"] * u)
-        units.append(u)
-    if not units:
-        return x, torch.zeros(len(x0), 0, x0.shape[1], device=x0.device)
-    return x, torch.stack(units, 1)
-
-
-def grid_field(grid, cfg, unc, anchor):
-    if cfg["steps"] <= 0:
-        return torch.zeros(0, len(grid), grid.shape[1], device=grid.device)
-    cache, out = {}, []
-    use_acq = unc is not None and unc.n_obs > 0
-    for k, h in enumerate(schedule(cfg)):
-        key = unc.level_index(h) if (cfg["beta"] <= 0 and use_acq) else ("k", k)
-        if key not in cache:
-            cache[key] = unit_direction(grid, h, unc, anchor, cfg["beta"])
-        out.append(cache[key])
-    return torch.stack(out, 0)
-
-
-def structures(rho, c, e, dev):
-    R = int(math.ceil((rho + MARGIN) / CELL))
-    o = torch.arange(-R, R + 1, dtype=torch.float32, device=dev) * CELL
-    VX, VY = torch.meshgrid(o, o, indexing="ij")
-    nrm = (VX ** 2 + VY ** 2).sqrt()
-    proj = VX * e[0] + VY * e[1]
-    ball = nrm <= rho + MARGIN
-    cap = ball & (proj >= c * rho - MARGIN)
-    cone = ball & (proj >= c * nrm - MARGIN)
-    return cap, cone, R
-
-
-def erode(mask, ker, R):
-    out = F.conv2d(mask[None, None].float(), ker[None, None].float(), padding=R)[0, 0]
-    return out >= ker.sum() - 0.5
+        q = frontier_probe(
+            x0[a:a + chunk], anchor, unc, cfg["steps"], cfg["step"], cfg["noise"],
+            beta=cfg["beta"], h_max=cfg["h_max"], h_min=cfg["h_min"], seed_h=seed_h,
+            project=project, mode=cfg["mode"], archive=archive, knn=cfg["knn"],
+            select=cfg["select"],
+        )
+        P = torch.stack(pts, 0)
+        walk = torch.cat([torch.zeros(1, P.shape[1], device=P.device),
+                          (P[1:] - P[:-1]).norm(dim=-1).cumsum(0)], 0)
+        at = (P == q.unsqueeze(0)).all(-1).float().argmax(0)
+        for o, v in zip(out, (q, P[0], walk.gather(0, at.unsqueeze(0))[0])):
+            o.append(v)
+    return tuple(torch.cat(o, 0) for o in out)
 
 
 def component_distance(x, gap):
@@ -174,13 +128,6 @@ def component_distance(x, gap):
     dx = torch.clamp(a1 - x[:, 0], min=0) + torch.clamp(x[:, 0] - a2, min=0)
     dy = torch.clamp(b1 - x[:, 1], min=0) + torch.clamp(x[:, 1] - b2, min=0)
     return (dx ** 2 + dy ** 2).sqrt()
-
-
-def cell_index(x, dom):
-    span = dom.hi - dom.lo
-    ix = ((x[:, 0] - dom.lo) / span * dom.bins).long().clamp(0, dom.bins - 1)
-    iy = ((x[:, 1] - dom.lo) / span * dom.bins).long().clamp(0, dom.bins - 1)
-    return ix, iy
 
 
 def hits_by_iter(log):
@@ -216,151 +163,63 @@ def ckpt_iter(ck, num_iters):
     return int(ck.split("_")[1].split(".")[0])
 
 
-def quantiles(v):
-    if len(v) == 0:
-        return float("nan"), float("nan"), float("nan")
-    q = torch.quantile(v.float().cpu(), torch.tensor([0.1, 0.5, 0.9]))
-    return float(q[0]), float(q[1]), float(q[2])
-
-
-@torch.no_grad()
-def draw_seeds(gen, cfg, dom, n, dev):
-    x_gen = gen.sample(n, alpha=1.0, device=dev)
-    x0 = dom.project(x_gen + cfg["seed_h"] * torch.randn_like(x_gen))
-    anchor = gen.sample(cfg["anchor_n"], alpha=1.0, device=dev)
-    return x0, anchor
-
-
-def analyze(d, ckpt, n, angles, cs, window, dev):
+def analyze(d, ckpt, n, window, dev, basin):
+    """Capture probability of one probe of the round after ckpt, with two upper bounds. A query
+    in C lies within its path length of its seed, so the seed lies within that length of C (the
+    path bound, which holds at any cap). The cap bound replaces the path length by the cap rho.
+    violations counts hits outside the path bound and must be 0. With basin, the seeds on the grid
+    whose query lands in C and the seed density are saved for the map."""
     dom, gen, unc, cfg = load_state(d, ckpt, dev)
-    rho, gap, B = cfg["rho"], cfg["gap"], cfg["B"]
+    gap, B = cfg["gap"], cfg["B"]
     torch.manual_seed(0)
-
-    x0, anchor = draw_seeds(gen, cfg, dom, n, dev)
-    end, units = flow(x0, cfg, unc, anchor, dom.project)
-    hit = dom.in_component(end)
-    seed_in = dom.in_component(x0)
-    upper = component_distance(x0, gap) <= rho
-    ix, iy = cell_index(x0, dom)
-
-    grid = torch.tensor(np.stack([dom.X.ravel(), dom.Y.ravel()], -1),
-                        dtype=torch.float32, device=dev)
-    U = grid_field(grid, cfg, unc, anchor)
-    end_grid, _ = flow(grid, cfg, unc, anchor, dom.project)
-    basin = dom.in_component(end_grid).reshape(dom.bins, dom.bins)
-    Cmask = torch.tensor(dom.island, device=dev)
-
-    S_union = torch.zeros_like(Cmask)
-    traj_cert = torch.zeros(n, dtype=torch.bool, device=dev)
-    best = (0.0, float("nan"), float("nan"))
-    for ang in angles:
-        e = torch.tensor([math.cos(math.radians(ang)), math.sin(math.radians(ang))],
-                         dtype=torch.float32, device=dev)
-        if U.shape[0] == 0:
-            break
-        a_field = (U @ e).min(dim=0).values.reshape(dom.bins, dom.bins)
-        a_traj = (units @ e).min(dim=1).values
-        for c in cs:
-            cap, cone, R = structures(rho, c, e, dev)
-            S_cap = erode(Cmask, cap, R)
-            if not bool(S_cap.any()):
-                continue
-            S = S_cap & erode(a_field >= c, cone, R)
-            S_union |= S
-            traj_cert |= (a_traj >= c) & S_cap[ix, iy]
-            mass = float(S[ix, iy].float().mean())
-            if mass > best[0]:
-                best = (mass, ang, c)
-
-    field_cert = S_union[ix, iy]
+    with torch.no_grad():
+        x0 = gen.sample(n, alpha=1.0, device=dev)
+    query, seed, path = probe_batches(gen, unc, cfg, dom, x0, cfg["seed_h"])
+    hit = dom.in_component(query)
+    dist = component_distance(seed, gap)
+    upper_path = dist <= path
+    hit_path = path[hit]
     p_exact = float(hit.float().mean())
-    p_se = math.sqrt(max(p_exact * (1 - p_exact), 0.0) / n)
-    lower_field = float(field_cert.float().mean())
-    lower_traj = float(traj_cert.float().mean())
-    ub = float(upper.float().mean())
-    violations = int((field_cert & ~hit).sum())
-    n_hit = int(hit.sum())
-    cert_frac = float((field_cert & hit).sum()) / max(n_hit, 1)
-
-    e_gap = torch.tensor([0.0, 1.0], device=dev)
-    moved = hit & ~seed_in
-    if units.shape[1] > 0:
-        q10, q50, q90 = quantiles((units[moved] @ e_gap).min(dim=1).values)
-    else:
-        q10 = q50 = q90 = float("nan")
-
+    tq = torch.quantile(path, torch.tensor([0.5, 0.9], device=path.device))
     it = ckpt_iter(ckpt, cfg["num_iters"])
-    obs = observed_rate(hits_by_iter(d / "log.txt"), it, window)
 
-    fig, ax = plt.subplots(figsize=(4.2, 4.2), constrained_layout=True)
-    ext = (dom.lo, dom.hi, dom.lo, dom.hi)
-    ax.contourf(dom.X, dom.Y, dom.V.astype(float), levels=[0.5, 1.5], colors=["#d9efd9"])
-    ax.contourf(dom.X, dom.Y, basin.cpu().numpy().astype(float), levels=[0.5, 1.5],
-                colors=["#4c78a8"], alpha=0.45)
-    ax.contourf(dom.X, dom.Y, S_union.cpu().numpy().astype(float), levels=[0.5, 1.5],
-                colors=["#e45756"], alpha=0.8)
-    dist = component_distance(grid, gap).reshape(dom.bins, dom.bins).cpu().numpy()
-    ax.contour(dom.X, dom.Y, dist, levels=[rho], colors="black", linestyles="--", linewidths=0.8)
-    H, _, _ = np.histogram2d(x0[:, 0].cpu().numpy(), x0[:, 1].cpu().numpy(),
-                             bins=dom.bins, density=True,
-                             range=[[dom.lo, dom.hi], [dom.lo, dom.hi]])
-    ax.contour(dom.X, dom.Y, H, levels=[0.01, 0.05], colors="gray", linewidths=0.6)
-    ax.set_xlim(ext[0], ext[1])
-    ax.set_ylim(ext[2], ext[3])
-    ax.set_aspect("equal")
-    ax.set_title(f"{d.name} {ckpt}\nblue: exact basin, red: certified S, dashed: B(C, rho)",
-                 fontsize=7)
-    out = LOGS / "capture"
-    out.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out / f"{d.name}_{ckpt.replace('.pt', '')}.png", dpi=160)
-    plt.close(fig)
-    np.savez(out / f"{d.name}_{ckpt.replace('.pt', '')}.npz",
-             basin=basin.cpu().numpy(), S=S_union.cpu().numpy(), seed_density=H)
+    if basin:
+        grid = torch.tensor(np.stack([dom.X.ravel(), dom.Y.ravel()], -1),
+                            dtype=torch.float32, device=dev)
+        end, _, _ = probe_batches(gen, unc, cfg, dom, grid, 0.0)
+        counts, m, _ = sample_counts(seed.cpu().numpy(), dom.V, dom.lo, dom.hi, dom.bins)
+        out = LOGS / "capture"
+        out.mkdir(parents=True, exist_ok=True)
+        np.savez(out / f"{d.name}_{ckpt.replace('.pt', '')}.npz",
+                 basin=dom.in_component(end).reshape(dom.bins, dom.bins).cpu().numpy(),
+                 seed_density=support_density(counts, m, dom.lo, dom.hi))
 
-    if units.shape[1] > 0 and int(moved.sum()) > 0:
-        al = (units[moved] @ e_gap).float().cpu()
-        qs = torch.quantile(al, torch.tensor([0.1, 0.5, 0.9]), dim=0)
-        net = quantiles(((end - x0)[moved] @ e_gap) / max(rho, 1e-8))
-        table = np.column_stack([
-            np.arange(al.shape[1]), np.array(schedule(cfg)),
-            qs.T.numpy(), al.mean(0).numpy(), (al > 0).float().mean(0).numpy(),
-        ])
-        np.savetxt(out / f"{d.name}_{ckpt.replace('.pt', '')}_profile.csv", table,
-                   delimiter=",", comments="",
-                   header="step,h,align_q10,align_q50,align_q90,align_mean,frac_positive")
-        emit(f"    profile {d.name} {ckpt}: n_hit {int(moved.sum())}, "
-             f"net advance / rho q10 {net[0]:.3f} q50 {net[1]:.3f} q90 {net[2]:.3f}, "
-             f"mean alignment over steps {float(al.mean()):.3f}")
-        
     return {
         "run": d.name, "gap": gap, "seed": cfg["seed"], "ckpt": ckpt, "iter": it,
-        "rho": rho, "sigma0": cfg["seed_h"], "beta": cfg["beta"], "B": B,
-        "p_exact": p_exact, "p_exact_se": p_se,
-        "p_seed_in_C": float(seed_in.float().mean()), "upper_thm34": ub,
-        "lower_field": lower_field, "lower_traj": lower_traj,
-        "best_angle": best[1], "best_c": best[2],
-        "violations": violations, "hits_certified_frac": cert_frac,
-        "align_hit_q10": q10, "align_hit_q50": q50, "align_hit_q90": q90,
-        "round_lb_field": 1.0 - (1.0 - lower_field) ** B,
-        "round_exact": 1.0 - (1.0 - p_exact) ** B,
-        "round_ub": min(1.0, B * ub),
-        "pred_hits_per_round": B * p_exact, "obs_hits_per_round": obs,
+        "cap": cfg["cap"], "sigma0": cfg["seed_h"], "select": int(cfg["select"]), "B": B,
+        "p_exact": p_exact,
+        "p_exact_se": math.sqrt(max(p_exact * (1 - p_exact), 0.0) / n),
+        "p_seed_in_C": float(dom.in_component(seed).float().mean()),
+        "upper_path": float(upper_path.float().mean()),
+        "upper_cap": float((dist <= cfg["cap"]).float().mean()),
+        "violations": int((hit & ~upper_path).sum()),
+        "travel_q50": float(tq[0]), "travel_q90": float(tq[1]),
+        "travel_hit_q50": float(hit_path.median()) if len(hit_path) else float("nan"),
+        "at_seed": float((path == 0).float().mean()),
+        "pred_hits_per_round": B * p_exact,
+        "obs_hits_per_round": observed_rate(hits_by_iter(d / "log.txt"), it, window),
     }
 
 PLOT_RC = {"font.size": 7, "axes.labelsize": 7, "axes.titlesize": 7.5,
            "xtick.labelsize": 6.5, "ytick.labelsize": 6.5, "legend.fontsize": 6,
            "axes.linewidth": 0.7}
-C_EXACT, C_BOUND, C_LOWER, C_LIGHT = "red", "black", "dimgray", "pink"
+C_EXACT, C_BOUND, C_CAP, C_LOWER, C_LIGHT = "red", "black", "gray", "dimgray", "pink"
 SERIES_STYLE = {
     "exact": dict(color=C_EXACT, ls="-", marker="s", ms=3),
-    "bound": dict(color=C_BOUND, ls="--", marker="o", ms=3),
-    "lower": dict(color=C_LOWER, ls=":", marker="x", ms=3),
+    "path": dict(color=C_BOUND, ls="--", marker="o", ms=3),
+    "cap": dict(color=C_CAP, ls=":", marker="x", ms=3),
 }
-SERIES_LABEL = {
-    "exact": r"Capture probability $\nu_t(C)$",
-    "bound": r"Upper bound $\mu^{seed}(C\oplus B_\rho)$ (Thm. 3.4)",
-    "lower": r"Lower bound $\mu^{seed}(C\ominus B_\rho)$",
-}
+SERIES_KEY = {"cap": "upper_cap", "path": "upper_path", "exact": "p_exact"}
 
 
 REPLAY_SKIP = {"dir", "seed", "verbose", "num_iters", "eval_every", "ckpt_every",
@@ -472,6 +331,17 @@ def round_total(rs, key):
     y = np.array([r[key] for r in rs])
     return float(rs[0]["B"] * np.sum(0.5 * (y[1:] + y[:-1]) * np.diff(it)))
 
+def capture_totals(run):
+    """Capture mass, path bound and cap bound of one run summed over its rounds, from
+    capture.csv. All are nan without two analyzed checkpoints."""
+    nan = {"mass": float("nan"), "bound": float("nan"), "cap": float("nan")}
+    if not (LOGS / "capture.csv").exists():
+        return nan
+    rs = sorted((r for r in read_rows() if r["run"] == run), key=lambda r: r["iter"])
+    if len(rs) < 2:
+        return nan
+    return {"mass": round_total(rs, "p_exact"), "bound": round_total(rs, "upper_path"),
+            "cap": round_total(rs, "upper_cap")}
 
 def logged_hits(run):
     d = next(iter(sorted(EXP.glob(f"*/{run}"))), None)
@@ -518,13 +388,8 @@ def plot_sweep(ax, rows, pick, xkey, name):
     if not xs:
         emit(f"plot {name}: no rows in capture.csv")
         return
-    series = {
-        "bound": lambda r: r["upper_thm34"],
-        "lower": lambda r: r["p_seed_in_C"] if r["rho"] <= 0 else 0.0,
-        "exact": lambda r: r["p_exact"],
-    }
-    for key, fn in series.items():
-        pts = [mean_std([fn(r) for r in groups[x]]) for x in xs]
+    for key, col in SERIES_KEY.items():
+        pts = [mean_std([r[col] for r in groups[x]]) for x in xs]
         mu = np.array([p[0] for p in pts])
         sd = np.array([p[1] for p in pts])
         ax.errorbar(xs, mu, yerr=[np.minimum(sd, 0.9 * mu), sd], lw=1.3,
@@ -535,38 +400,27 @@ def plot_sweep(ax, rows, pick, xkey, name):
     ax.set_ylim(bottom=0)
 
 
-def plot_map(ax, rows, run, ckpt, gap):
+def plot_map(ax, run, ckpt, gap):
     ax.set_xticks([])
     ax.set_yticks([])
     npz = LOGS / "capture" / f"{run}_{ckpt}.npz"
-    row = next((r for r in rows if r["run"] == run and r["ckpt"] == ckpt + ".pt"), None)
-    if not npz.exists() or row is None:
-        emit(f"plot map: missing {npz} or its row in capture.csv")
+    if not npz.exists():
+        emit(f"plot map: missing {npz}, analyze {run} with --plot_run {run} --plot_ckpt {ckpt}")
         return
     z = np.load(npz)
-    rho = row["rho"]
     X, Y, V, _, _ = build_grid(gap)
     lo, hi, _ = grid_bounds(gap)
-    a1, a2, b1, b2 = -1.5, 0.5, 2.0 + gap, 3.0 + gap
-    dx = np.maximum(np.maximum(a1 - X, X - a2), 0.0)
-    dy = np.maximum(np.maximum(b1 - Y, Y - b2), 0.0)
     ext = (lo, hi, lo, hi)
     ax.imshow(V.T, extent=ext, origin="lower", vmin=0, vmax=1, aspect="auto",
               cmap=ListedColormap(["white", "#EAF3EC"]))
     basin = np.ma.masked_where(~z["basin"], np.ones(z["basin"].shape))
     ax.imshow(basin.T, extent=ext, origin="lower", vmin=0, vmax=1, aspect="auto",
               cmap=ListedColormap([C_EXACT]), interpolation="nearest")
-    ax.contour(X, Y, np.hypot(dx, dy), levels=[rho], colors=C_BOUND,
-               linestyles="--", linewidths=0.8)
     ax.contour(X, Y, blur(z["seed_density"]), levels=[0.01, 0.05], colors=C_LOWER,
                linewidths=0.6)
-
-    x0 = max(lo, min(X[V].min(), a1 - rho))
-    x1 = min(hi, max(X[V].max(), a2 + rho))
-    y0 = max(lo, min(Y[V].min(), b1 - rho))
-    y1 = min(hi, max(Y[V].max(), b2 + rho))
-    half = 0.5 * max(x1 - x0, y1 - y0) + 0.15
-    cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+    xv, yv = X[V], Y[V]
+    half = 0.5 * max(xv.max() - xv.min(), yv.max() - yv.min()) + 0.3
+    cx, cy = 0.5 * (xv.min() + xv.max()), 0.5 * (yv.min() + yv.max())
     ax.set_xlim(cx - half, cx + half)
     ax.set_ylim(cy - half, cy + half)
     ax.legend(handles=[Line2D([], [], color=C_LOWER, lw=0.6, label="Seed density")],
@@ -574,24 +428,19 @@ def plot_map(ax, rows, run, ckpt, gap):
 
 
 def plot_totals(ax, rows, prefix):
-    runs = {}
-    for r in rows:
-        if r["run"].startswith(prefix):
-            runs.setdefault(r["run"], []).append(r)
-    names = sorted(k for k, v in runs.items() if len(v) >= 2)
+    names = sorted({r["run"] for r in rows if r["run"].startswith(prefix)})
+    tot = {k: capture_totals(k) for k in names}
+    names = [k for k in names if np.isfinite(tot[k]["mass"])]
     if not names:
         emit(f"plot totals: no runs with two or more checkpoints match {prefix}")
         return
-    obs, mass, bound = [], [], []
-    for name in names:
-        rs = sorted(runs[name], key=lambda r: r["iter"])
-        obs.append(logged_hits(name))
-        mass.append(round_total(rs, "p_exact"))
-        bound.append(round_total(rs, "upper_thm34"))
-        emit(f"plot totals {name}: observed {obs[-1]:.0f}, capture mass {mass[-1]:.0f}, "
-             f"bound {bound[-1]:.0f}")
+    obs = [logged_hits(k) for k in names]
+    mass = [tot[k]["mass"] for k in names]
+    bound = [tot[k]["bound"] for k in names]
+    for k, o, m, b in zip(names, obs, mass, bound):
+        emit(f"plot totals {k}: observed {o:.0f}, capture mass {m:.0f}, path bound {b:.0f}")
     emit(f"plot totals mean: observed {np.nanmean(obs):.0f}, capture mass {np.mean(mass):.0f}, "
-         f"bound {np.mean(bound):.0f}")
+         f"path bound {np.mean(bound):.0f}")
     pos = np.arange(len(names))
     w = 0.27
     ax.bar(pos - w, obs, w, color=C_LOWER)
@@ -612,7 +461,7 @@ def plot_rounds(ax, rows, prefix):
     if len(its) < 2:
         emit(f"plot rounds: fewer than two checkpoints match {prefix}")
         return
-    for key, col in (("bound", "upper_thm34"), ("exact", "p_exact")):
+    for key, col in SERIES_KEY.items():
         pts = [mean_std([r[col] for r in groups[i]]) for i in its]
         mu = np.array([p[0] for p in pts])
         sd = np.array([p[1] for p in pts])
@@ -651,7 +500,7 @@ def plot_panel(run, ckpt, gap):
     prefix = run.rsplit("_s", 1)[0] + "_s"
     with plt.rc_context(PLOT_RC):
         fig, ax = axes_grid(2, 3)
-        plot_map(ax[0][0], rows, run, ckpt, gap)
+        plot_map(ax[0][0], run, ckpt, gap)
         ax[0][0].set_title(rf"(a) Capture set ($\Delta$={gap:g})", pad=3)
 
         plot_rounds(ax[0][1], rows, prefix)
@@ -662,10 +511,10 @@ def plot_panel(run, ckpt, gap):
         label_axes(ax[0][2], "c", "Queries in component", "Seed", r"Queries in $C$")
 
         plot_sweep(ax[1][0], rows, lambda n: n.startswith("drift_tr") and "_sh0_" in n,
-                   "rho", "travel")
+                   "cap", "travel")
         ax[1][0].axvline(gap, color=C_LOWER, ls=":", lw=0.8)
-        ax[1][0].set_xlim(1.4, 2.6)
-        label_axes(ax[1][0], "d", "Travel sweep", r"Travel $\rho$ ($\sigma_0$=0)",
+        ax[1][0].set_xlim(0.4, 2.6)
+        label_axes(ax[1][0], "d", "Travel sweep", r"Travel cap $\rho$ ($\sigma_0$=0)",
                    "Per-probe probability")
 
         plot_sweep(ax[1][1], rows, lambda n: n.startswith("drift_sh") and "_tr0_" in n,
@@ -678,15 +527,12 @@ def plot_panel(run, ckpt, gap):
                    "Fraction of runs")
 
         handles = [
-            Line2D([], [], lw=1.4, label=r"Capture: $\Phi_t^{-1}(C)$, $\nu_t(C)$",
-                   **SERIES_STYLE["exact"]),
-            Line2D([], [], lw=1.4, label=r"Upper: $C\oplus B_\rho$ (Thm. 3.4)",
-                   **SERIES_STYLE["bound"]),
-            Line2D([], [], lw=1.4, label=r"Lower: $C\ominus B_\rho$",
-                   **SERIES_STYLE["lower"]),
+            Line2D([], [], lw=1.4, label=r"Capture $\nu_t(C)$", **SERIES_STYLE["exact"]),
+            Line2D([], [], lw=1.4, label=r"Path bound $d(s, C)\leq L$", **SERIES_STYLE["path"]),
+            Line2D([], [], lw=1.4, label=r"Cap bound $C\oplus B_\rho$", **SERIES_STYLE["cap"]),
             Patch(color=C_LOWER, label=r"Observed $N_C$"),
             Patch(color=C_EXACT, label=r"Capture mass $\Lambda_C$"),
-            Patch(color=C_LIGHT, label="Thm. 3.4 total"),
+            Patch(color=C_LIGHT, label="Path bound total"),
         ]
         fig.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.5, 0.0), ncol=3,
                    frameon=False, borderaxespad=0.0, fontsize=7)
@@ -702,10 +548,8 @@ def main():
     p.add_argument("dirs", nargs="*")
     p.add_argument("--ckpts", type=str,
                    default="ckpt_0.pt,ckpt_100.pt,ckpt_200.pt,ckpt_300.pt,ckpt_400.pt,last.pt")
-    p.add_argument("--n", type=int, default=100_000)
+    p.add_argument("--n", type=int, default=50_000)
     p.add_argument("--window", type=int, default=10)
-    p.add_argument("--angles", type=str, default="50,60,70,80,90,100,110,120,130")
-    p.add_argument("--cs", type=str, default="0.5,0.6,0.7,0.8,0.866,0.9,0.95,0.98")
     p.add_argument("--plot", action="store_true")
     p.add_argument("--plot_run", type=str, default="drift_gap2.0_s0")
     p.add_argument("--plot_ckpt", type=str, default="ckpt_0")
@@ -717,31 +561,31 @@ def main():
     a = p.parse_args()
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    angles = [float(t) for t in a.angles.split(",")]
-    cs = [float(t) for t in a.cs.split(",")]
     LOGS.mkdir(parents=True, exist_ok=True)
 
     rows = []
     if a.dirs:
-        emit(f"{'run':30s} {'ckpt':12s} {'gap':>4s} {'rho':>5s} {'sig0':>5s} "
-             f"{'lb_field':>9s} {'lb_traj':>9s} {'p_exact':>9s} {'ub_3.4':>9s} "
-             f"{'viol':>5s} {'cert/hit':>8s} {'c_q50':>6s} {'pred':>7s} {'obs':>7s}")
+        emit(f"{'run':30s} {'ckpt':12s} {'gap':>4s} {'cap':>5s} {'sig0':>5s} {'sel':>3s} "
+             f"{'p_exact':>9s} {'up_path':>9s} {'up_cap':>9s} {'viol':>5s} {'t_q50':>6s} "
+             f"{'t_q90':>6s} {'t_hit':>6s} {'seed':>5s} {'pred':>7s} {'obs':>7s}")
     for d in a.dirs:
         d = Path(d)
         for ck in a.ckpts.split(","):
             if not (d / "checkpoints" / ck).exists():
                 continue
             try:
-                r = analyze(d, ck, a.n, angles, cs, a.window, dev)
+                r = analyze(d, ck, a.n, a.window, dev,
+                            basin=(d.name == a.plot_run and ck == a.plot_ckpt + ".pt"))
             except Exception as e:
                 emit(f"{d.name:30s} {ck:12s} FAILED: {type(e).__name__}: {e}")
                 continue
             rows.append(r)
-            emit(f"{r['run']:30s} {r['ckpt']:12s} {r['gap']:4.1f} {r['rho']:5.2f} "
-                 f"{r['sigma0']:5.2f} {r['lower_field']:9.5f} {r['lower_traj']:9.5f} "
-                 f"{r['p_exact']:9.5f} {r['upper_thm34']:9.5f} {r['violations']:5d} "
-                 f"{r['hits_certified_frac']:8.3f} {r['align_hit_q50']:6.3f} "
-                 f"{r['pred_hits_per_round']:7.3f} {r['obs_hits_per_round']:7.3f}")
+            emit(f"{r['run']:30s} {r['ckpt']:12s} {r['gap']:4.1f} {r['cap']:5.2f} "
+                 f"{r['sigma0']:5.2f} {r['select']:3d} {r['p_exact']:9.5f} "
+                 f"{r['upper_path']:9.5f} {r['upper_cap']:9.5f} {r['violations']:5d} "
+                 f"{r['travel_q50']:6.2f} {r['travel_q90']:6.2f} {r['travel_hit_q50']:6.2f} "
+                 f"{r['at_seed']:5.3f} {r['pred_hits_per_round']:7.3f} "
+                 f"{r['obs_hits_per_round']:7.3f}")
 
     if rows:
         path = LOGS / "capture.csv"

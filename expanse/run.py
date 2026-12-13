@@ -565,7 +565,7 @@ class DriftLoop:
             metrics["buf_cov"] = self.buffer_coverage()
             if len(x_probe):
                 metrics["r_seed"] = r_seed
-                for k in ("acq_ratio", "travel"):
+                for k in ("acq_ratio", "travel", "travel_q50", "travel_q90", "at_seed"):
                     if k in rec:
                         metrics[k] = rec[k]
             metrics["r_max"] = max(self.r_seed_max, self.r_tau_max)

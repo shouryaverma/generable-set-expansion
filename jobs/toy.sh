@@ -10,13 +10,16 @@
 #   bash jobs/toy.sh priming      Priming, its probe without mixture and its Rec-F at gaps 0 1 2 4 6, Rec-F + mixture at gaps 1 2
 #   bash jobs/toy.sh flow         flow and its Rec-F at 1, 10 and 100 steps, gaps 0 1 2 4 6, independent coupling at gap 2
 #   bash jobs/toy.sh marginal     drifting without the pull marginal, with and without the mixture, gaps 2 4 6
-#   bash jobs/toy.sh ablations    probe parts and directions for drifting, Priming and one-step flow at gap 2
+#   bash jobs/toy.sh ablations    every part of the method knocked out once at gap 2, drifting, then one-step flow, then Priming
 #   bash jobs/toy.sh sweeps       travel and seed scale at gap 2
 #   bash jobs/toy.sh controls     random and kNN probe directions for drifting, gaps 0 1 2
 #   bash jobs/toy.sh density      VSD and GenBO priors, box sweep with drifting
 #   bash jobs/toy.sh regularizer  GenBO with its released regularizer (CPU)
 #   bash jobs/toy.sh baselines    every run that does not depend on the probe: Rec-F arms, VSD and GenBO priors and boxes
-#   bash jobs/toy.sh select       current probe and query selection side by side: drifting gaps 0 2 6, Priming gaps 1 2, one-step flow gaps 2 4, ActFlow at gap 2
+#   bash jobs/toy.sh ray          method test: random rays with query selection, no rejections, no pull marginal, drifting gaps 2 6
+#   bash jobs/toy.sh end          endpoint arm of the selection pilot: drifting gaps 0 2 6, Priming gaps 1 2, one-step flow gaps 2 4
+#   bash jobs/toy.sh final        drifting ablations at gap 6, the method at every gap, one-step flow and Priming at the remaining gaps
+#   bash jobs/toy.sh ablations6   the ablations at gap 6 for Priming and one-step flow, matching drifting
 #   bash jobs/toy.sh capture      capture analysis and first-hit runs at gap 2, after expanse and sweeps
 # Never overwrite this file while a stage is running: bash reads it as it executes.
 set -euo pipefail
@@ -28,17 +31,19 @@ AF="$PY -m adm.task_agnostic toy gp --num_iters 500 --no_visualize"
 BASE="$PY -m expanse.baselines"
 CPU="env CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=4 MKL_NUM_THREADS=4"
 PRETRAIN="--num_iters 0 --pretrain_target_cov 0.033 --pretrain_tau 0.01 --pretrain_check_every 100 --pretrain_max_steps 5000"
-LOOP="--num_iters 500 --drift_steps 100 --batch_size 512 --n_pos 512 --n_neg_max 1024 --n_data 512 --seed_buffer --ft_min_dataset_size 0 --ema_decay 0.0 --thin_radius 0.05 --probe_h_max 1.0 --probe_beta 0 --probe_steps 130"
+LOOP_END="--num_iters 500 --drift_steps 100 --batch_size 512 --n_pos 512 --n_neg_max 1024 --n_data 512 --seed_buffer --ft_min_dataset_size 0 --ema_decay 0.0 --thin_radius 0.05 --probe_h_max 1.0 --probe_beta 0 --probe_steps 130"
+LOOP="$LOOP_END --probe_select"
 PRIMING="--consolidation priming --noise_dim 2"
 OWN="--samples_per_iter 0 --model_samples 64 --no_uncertainty"
 W100="--noise_scale 0.0 --dps_weight 100"
 W13="--noise_scale 0.0 --dps_weight 13"
-FLOW="--noise_scale 0.0 --init_positives 512 --thin_radius 0.05 --ft_min_dataset_size 0 --probe_steps 130"
+FLOW_END="--noise_scale 0.0 --init_positives 512 --thin_radius 0.05 --ft_min_dataset_size 0 --probe_steps 130"
+FLOW="$FLOW_END --probe_select"
 PROBE="--occupancy_probe"
 OT="--ot_coupling"
+RAY="--probe_mode random_direction"
 SUB="0.0 1.0 2.0 4.0 6.0"
-ABL=("noprobe --probe_steps 0 --probe_seed_h 0.0" "seedonly --probe_steps 0"
-     "prioronly --no_uncertainty --probe_beta 1.0" "noanneal --probe_h_max 0.1 --probe_seed_h 1.0"
+ABL=("seedonly --probe_steps 0" "noanneal --probe_h_max 0.1 --probe_seed_h 1.0"
      "nothin --thin_radius 0.0" "random --probe_mode random_direction"
      "knn --probe_mode knn_novelty --knn 15")
 GAPS="0.0 0.5 1.0 1.5 2.0 2.5 3.0 4.0 5.0 6.0"
@@ -97,13 +102,17 @@ marginal)
     ex $D/drift_nomarg_probe_gap${g}_s$s $s $g $LOOP --no_marginal --gamma_max 0
   done; done | queue ;;
 ablations)
-  { for x in "${ABL[@]}"; do
+  { for x in "${ABL[@]}" "probe --gamma_max 0" "nomarg --no_marginal"; do
       read -r arm flags <<< "$x"
-      for s in 0 1 2 3 4; do
-        ex $D/drift_${arm}_gap2.0_s$s $s 2.0 $LOOP $flags
-        pp $D/priming_${arm}_gap2.0_s$s $s 2.0 $LOOP $flags
-      done
+      for s in 0 1 2 3 4; do ex $D/drift_${arm}_gap2.0_s$s $s 2.0 $LOOP $flags; done
+    done
+    for x in "${ABL[@]}"; do
+      read -r arm flags <<< "$x"
       for s in 0 1 2; do fl $S/flow1_${arm}_gap2.0_s$s $s 2.0 1 $PROBE $OT $flags; done
+    done
+    for x in "${ABL[@]}" "probe --gamma_max 0"; do
+      read -r arm flags <<< "$x"
+      for s in 0 1 2 3 4; do pp $D/priming_${arm}_gap2.0_s$s $s 2.0 $LOOP $flags; done
     done; } | queue ;;
 sweeps)
   for s in 0 1 2; do
@@ -156,22 +165,46 @@ baselines)
     for b in 5.5 11.0 22.0 44.0; do for s in 0 1 2; do for m in vsd genbo; do
       echo "$N/${m}_uni_box${b}_gap2.0_s$s $BASE --seed $s --gap 2.0 --box $b --method $m --prior uniform"
     done; done; done; } | queue ;;
-select)
+end)
   { for g in 0.0 2.0 6.0; do for s in 0 1 2 3 4; do
-      ex $D/drift_gap${g}_s$s $s $g $LOOP
-      ex $D/drift_sel_gap${g}_s$s $s $g $LOOP --probe_select
+      ex $D/drift_end_gap${g}_s$s $s $g $LOOP_END
     done; done
     for g in 1.0 2.0; do for s in 0 1 2 3 4; do
-      pp $D/priming_gap${g}_s$s $s $g $LOOP
-      pp $D/priming_sel_gap${g}_s$s $s $g $LOOP --probe_select
+      pp $D/priming_end_gap${g}_s$s $s $g $LOOP_END
     done; done
     for g in 2.0 4.0; do for s in 0 1 2; do
-      fl $S/flow1_gap${g}_s$s $s $g 1 $PROBE $OT
-      fl $S/flow1_sel_gap${g}_s$s $s $g 1 $PROBE $OT --probe_select
-    done; done
-    for s in 0 1 2; do af $S/af_w100_gap2.0_s$s $s 2.0 $W100; done; } | queue ;;
+      echo "$S/flow1_end_gap${g}_s$s $AF --seed $s --strait_gap $g $FLOW_END --num_steps 1 $PROBE $OT"
+    done; done; } | queue ;;
 capture)
   $PY -m expanse.capture $D/drift_gap2.0_s{0,1,2,3,4} --launch $D/drift_gap2.0_s0
-  $PY -m expanse.capture $D/drift_tr*_sh0_gap2.0_s* $D/drift_sh*_tr0_gap2.0_s* --ckpts last.pt ;;
+  $PY -m expanse.capture $D/drift_tr*_sh0_gap2.0_s* $D/drift_sh*_tr0_gap2.0_s* ;;
+ray)
+  for g in 2.0 6.0; do for s in 0 1 2 3 4; do
+    ex $D/drift_ray_gap${g}_s$s $s $g $LOOP $RAY --gamma_max 0 --no_marginal
+  done; done | queue ;;
+final)
+  { for x in "${ABL[@]}" "probe --gamma_max 0" "nomarg --no_marginal"; do
+      read -r arm flags <<< "$x"
+      for s in 0 1 2 3 4; do ex $D/drift_${arm}_gap6.0_s$s $s 6.0 $LOOP $flags; done
+    done
+    for g in $GAPS; do for s in $(seeds $g); do ex $D/drift_gap${g}_s$s $s $g $LOOP; done; done
+    for g in 0.0 1.0 6.0; do for s in 0 1 2; do fl $S/flow1_gap${g}_s$s $s $g 1 $PROBE $OT; done; done
+    for g in 0.0 4.0 6.0; do for s in 0 1 2 3 4; do pp $D/priming_gap${g}_s$s $s $g $LOOP; done; done; } | queue ;;
+ablations6)
+  { for x in "${ABL[@]}"; do
+      read -r arm flags <<< "$x"
+      for s in 0 1 2; do fl $S/flow1_${arm}_gap6.0_s$s $s 6.0 1 $PROBE $OT $flags; done
+    done
+    for s in 0 1 2; do
+      echo "$S/flow1_end_gap6.0_s$s $AF --seed $s --strait_gap 6.0 $FLOW_END --num_steps 1 $PROBE $OT"
+    done
+    for x in "${ABL[@]}" "probe --gamma_max 0"; do
+      read -r arm flags <<< "$x"
+      for s in 0 1 2 3 4; do pp $D/priming_${arm}_gap6.0_s$s $s 6.0 $LOOP $flags; done
+    done
+    for s in 0 1 2 3 4; do
+      pp $D/priming_end_gap6.0_s$s $s 6.0 $LOOP_END
+      pp $D/priming_recmix_gap6.0_s$s $s 6.0 $LOOP $OWN
+    done; } | queue ;;
 *) echo "unknown stage $STAGE"; exit 2 ;;
 esac

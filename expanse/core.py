@@ -132,6 +132,7 @@ def drift_loss(
     tangent: bool = False,
     force_cap: Optional[float] = None,
     pull_marginal: bool = True,
+    n_grad: Optional[int] = None,
 ):
     B, C_g, S = gen.shape
     dev, dt = gen.device, torch.float32
@@ -208,6 +209,8 @@ def drift_loss(
         goal_s = old_gen_s + step * force_total
 
     diff = gen / scale_inputs - goal_s
+    if n_grad is not None:
+        diff = diff[:, :n_grad]
     loss = (diff ** 2).mean(dim=(1, 2))
     info = {k: v.detach() for k, v in info.items()}
     return loss, info
@@ -415,14 +418,20 @@ def frontier_probe(
     select it is the point on the path, seed included, with the largest query_score at bandwidth
     h_min, so the path may cross designs known to be invalid while the query lands where a new
     valid design is most likely. The caller draws x0 and anchor from its own generator, so one
-    probe serves every paradigm."""
+    probe serves every paradigm.
+
+    record receives the seeds, the path length from each seed to its query, which bounds the
+    distance between them, the mean, median and 90th percentile of that length, the fraction of
+    queries at their seed, and the acquisition ratio when the prior term is on."""
     if mode not in ("occupancy", "random_direction", "knn_novelty"):
         raise ValueError(f"unknown probe mode: {mode}")
     if project is None:
         project = lambda z: z
 
     with torch.no_grad():
-        x = project(x0 + seed_h * torch.randn_like(x0))
+        seed = project(x0 + seed_h * torch.randn_like(x0))
+    x = seed
+    walk = torch.zeros(len(x), device=x.device)
 
     use_acq = unc is not None and unc.n_obs > 0
     run_steps = steps
@@ -436,7 +445,7 @@ def frontier_probe(
         li_q = unc.level_index(h_min)
         best_s = query_score(unc, x, li_q)
         best = x.clone()
-        best_k = torch.zeros(len(x), device=x.device)
+        best_walk = walk.clone()
 
     fixed = None
     if mode == "random_direction":
@@ -476,25 +485,32 @@ def frontier_probe(
                 d = v_plus
 
         d = d / d.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        prev = x
         x = x + step_size * d
         if noise > 0 and mode == "occupancy":
             x = x + noise * torch.randn_like(x)
         x = project(x)
+        walk = walk + (x - prev).norm(dim=-1)
         if pick:
             s_k = query_score(unc, x, li_q)
             up = s_k > best_s
             best = torch.where(up[:, None], x, best)
             best_s = torch.where(up, s_k, best_s)
-            best_k = torch.where(up, torch.full_like(best_k, float(k + 1)), best_k)
+            best_walk = torch.where(up, walk, best_walk)
 
     if pick:
-        x = best
-        if record is not None:
-            record["travel"] = float(best_k.mean()) * step_size
-    if record is not None and ratios:
-        record["acq_ratio"] = sum(ratios) / len(ratios)
+        x, walk = best, best_walk
+    if record is not None:
+        q = torch.quantile(walk, torch.tensor([0.5, 0.9], device=walk.device))
+        record["seed"] = seed.detach()
+        record["path"] = walk.detach()
+        record["travel"] = float(walk.mean())
+        record["travel_q50"] = float(q[0])
+        record["travel_q90"] = float(q[1])
+        record["at_seed"] = float((walk == 0).float().mean())
+        if ratios:
+            record["acq_ratio"] = sum(ratios) / len(ratios)
     return x.detach()
-
 
 
 # ---------------------------------------------------------------------------

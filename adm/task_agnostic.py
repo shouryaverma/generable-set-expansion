@@ -1,3 +1,4 @@
+# task_agnostic.py start
 from diffusiongym import DummyReward
 
 from .explore import setup_and_run, build_parser
@@ -17,3 +18,4 @@ if __name__ == "__main__":
     parser = build_parser(add_extra_args)
     args = parser.parse_args()
     main(args)
+# task_agnostic.py end

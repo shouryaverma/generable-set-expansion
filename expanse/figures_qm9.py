@@ -1,6 +1,8 @@
 # drift/figures_qm9.py
 '''
-Figures over the budget-matched rows written by expanse.evaluate_qm9.
+Figures over the budget-matched rows written by expanse.evaluate_qm9. Runs are qm9_<arm>_s<seed>
+from jobs/qm9.sh factorial, the method without an arm token, and af_w10_s<seed> from
+jobs/qm9.sh actflow.
 
 python -m expanse.figures_qm9 panel
 python -m expanse.figures_qm9 factorial
@@ -9,7 +11,6 @@ python -m expanse.figures_qm9 iters
 python -m expanse.figures_qm9 budget
 python -m expanse.figures_qm9 cost
 python -m expanse.figures_qm9 scaling
-python -m expanse.figures_qm9 alpha
 python -m expanse.figures_qm9 space [--rebuild]
 python -m expanse.figures_qm9 audit
 python -m expanse.figures_qm9 table
@@ -20,7 +21,6 @@ import json
 import re
 import sys
 
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import yaml
@@ -28,8 +28,8 @@ from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
 
 from expanse.figures import (C_ABL_NP, CAP, EXP, FIG, LW, ROOT, STYLE, bar, finish, fmt, frame,
-                           grid, handles, inset_legend, log_welch, mean_sd, panel_title,
-                           rows_needed, series, set_style)
+                           grid, handles, inset_legend, log_mean, log_welch, mean_sd,
+                           panel_title, rows_needed, series, set_style)
 
 QM9 = EXP / "qm9"
 RES = EXP / "results" / "qm9"
@@ -37,26 +37,29 @@ SHARDS = "qm9_budget*.json"
 SPACE_CACHE = RES / "space_cache.npz"
 
 NFE_BUDGET = 16000
-LOW_NFE = (2, 3, 4)
+LOW_NFE = (1, 4)
 MATCH_NFE = 4
 IT = 100
 TEACHER_NFE = 100
-ALPHAS_FULL = (1.0, 1.25, 1.5, 2.0, 3.0)
 ITER_TICKS = (0, 50, 100, 150, 200)
 
-# Arm name, then run-name prefixes in order of preference. A later prefix is used only for
-# the NFE values at which no earlier prefix has a scored cell.
+# Arm name and run-name prefix. Every prefix is distinct, so a run matches one arm.
 ARMS = (
-    ("Expanse", ("v11_ours_s", "v10_probe_s")),
-    ("Expanse (no probe)", ("v10_noprobe_s",)),
-    ("Rec-F", ("v11_recf_s", "v3_recf_s")),
-    ("Rec-F + probe", ("v13_probe_s",)),
-    ("Rec-F + mixture", ("v13_mix_s",)),
-    ("ActFlow", ("v3_actflow_s",)),
-    ("ActFlow (no uncertainty)", ("v11_af0_s",)),
+    ("Expanse", "qm9_s"),
+    ("Endpoint", "qm9_end_s"),
+    ("No mixture", "qm9_probe_s"),
+    ("Rec-F", "qm9_rec_s"),
+    ("Rec-F + mixture", "qm9_recmix_s"),
+    ("Expanse Priming", "prime_s"),
+    ("Rec-F (Priming)", "prime_rec_s"),
+    ("Expanse Flow", "flow_s"),
+    ("Rec-F (flow, 1 step)", "flow_rec_s"),
+    ("ActFlow", "af_w10_s"),
 )
-ITER_ARMS = ("Expanse", "Rec-F", "ActFlow", "ActFlow (100 NFE)", "ActFlow (no uncertainty)")
+ITER_ARMS = ("Expanse", "Endpoint", "Rec-F", "ActFlow", "ActFlow (100 NFE)")
 BUDGET_ARMS = ("Rec-F", "ActFlow", "Expanse")
+TABLE_ARMS = ("Rec-F", "Expanse", "Rec-F (Priming)", "Expanse Priming",
+              "Rec-F (flow, 1 step)", "Expanse Flow", "ActFlow", "ActFlow (100 NFE)")
 
 # key: (axis label, scale, title)
 KEYS = {
@@ -71,12 +74,14 @@ KEYS = {
 }
 ALL_KEYS = ("cov0.2", "new_total", "sample_val", "outside", "ref_frac", "fixn_vendi",
             "nfe_per_valid", "valid_per_s")
-CORE_KEYS = ("cov0.2", "new_total", "sample_val", "fixn_vendi", "nfe_per_valid", "valid_per_s")
+CORE_KEYS = ("cov0.2", "new_total", "sample_val", "ref_frac", "outside", "fixn_vendi",
+             "nfe_per_valid")
+
 LOG_KEYS = {"nfe_per_valid", "valid_per_s"}
 
-SPACE_RUNS = {"ActFlow": ("v3_actflow_s0", MATCH_NFE),
-              "ActFlow (100 NFE)": ("v3_actflow_s0", 100),
-              "Expanse": ("v11_ours_s0", MATCH_NFE)}
+SPACE_RUNS = {"ActFlow": ("af_w10_s0", MATCH_NFE),
+              "ActFlow (100 NFE)": ("af_w10_s0", 100),
+              "Expanse": ("qm9_s0", MATCH_NFE)}
 
 
 # ------------------------------------------------------------------- loading
@@ -127,12 +132,8 @@ def annotate(r):
     run = r["run"]
     alpha = float(r.get("alpha", 1.0))
     if run == "teacher":
-        return dict(r, arm="Teacher", seed=-1, it=-1, rank=0, alpha=alpha, is_last=False)
-    arm = rank = None
-    for name, prefixes in ARMS:
-        for i, p in enumerate(prefixes):
-            if run.startswith(p):
-                arm, rank = name, i
+        return dict(r, arm="Teacher", seed=-1, it=-1, alpha=alpha, is_last=False)
+    arm = next((name for name, prefix in ARMS if run.startswith(prefix)), None)
     if arm is None or "_s" not in run:
         return None
     actflow = arm.startswith("ActFlow")
@@ -151,7 +152,7 @@ def annotate(r):
         it = None
     if it is None or it < 0:
         return None
-    return dict(r, arm=arm, seed=int(run.rsplit("_s", 1)[1]), it=it, rank=rank, alpha=alpha,
+    return dict(r, arm=arm, seed=int(run.rsplit("_s", 1)[1]), it=it, alpha=alpha,
                 is_last=(it == num_iters(run)))
 
 
@@ -166,12 +167,6 @@ def qm9_rows(budget=NFE_BUDGET, verbose=False):
         expand_fixn(a)
         rows.append(a)
     total = len(rows)
-
-    best = {}
-    for r in rows:
-        k = (r["arm"], r.get("nfe_per_sample"))
-        best[k] = min(best.get(k, r["rank"]), r["rank"])
-    rows = [r for r in rows if r["rank"] == best[(r["arm"], r.get("nfe_per_sample"))]]
 
     cell = lambda r: (r["run"], r["it"], r["alpha"], r.get("nfe_per_sample"))
     numbered = {cell(r) for r in rows if r.get("ckpt") != "last.pt"}
@@ -369,12 +364,12 @@ def panel_figure(out=None):
 
 # --------------------------------------------------------- factorial figure
 
-FACTORIAL_ARMS = ("Rec-F", "Rec-F + probe", "Rec-F + mixture", "Expanse")
+FACTORIAL_ARMS = ("Rec-F", "Rec-F + mixture", "No mixture", "Endpoint", "Expanse")
 FACTORIAL_SEEDS = (0, 1, 2)
 
 
 def qm9_log_counts(run):
-    for p in (QM9 / run / "log.txt", ROOT / "logs" / ("qm9_%s.log" % run)):
+    for p in (QM9 / run / "log.txt", ROOT / "logs" / ("%s.log" % run)):
         if not p.exists():
             continue
         text = p.read_text()
@@ -386,6 +381,9 @@ def qm9_log_counts(run):
 
 
 def factorial_figure(out=None):
+    """Every part of the method knocked out once on QM9 at 4 steps: Rec-F queries the model's
+    own samples, Rec-F + mixture adds the rejections, No mixture drops them from the method,
+    Endpoint queries the end of the probe path instead of the selected point."""
     out = out or FIG / "panel_qm9_factorial.png"
     rows = [r for r in matched(qm9_rows())
             if r["arm"] in FACTORIAL_ARMS and r["seed"] in FACTORIAL_SEEDS]
@@ -402,7 +400,7 @@ def factorial_figure(out=None):
     counts = {a: [qm9_log_counts(r["run"]) for r in last[a]] for a in arms}
     for k, (key, title, ylab, letter) in enumerate(
             (("fix100_new_total", "Per 100 valid", "New clusters", "c"),
-             (None, "Distinct positives", "Positives (round 200)", "d"))):
+             (None, "Distinct positives", "Positives (last round)", "d"))):
         a = ax[2 + k]
         for i, arm in enumerate(arms):
             v = ([c[0] for c in counts[arm]] if key is None else vals(last[arm], key))
@@ -413,15 +411,19 @@ def factorial_figure(out=None):
             if v:
                 a.set_ylim(0.95 * min(v), 1.02 * max(v))
 
-    print("%-16s %4s %16s %16s %16s %16s %16s"
-          % ("arm", "n", "new_total", "per100", "valid", "distinct_pos", "accepted"))
+    print("%-16s %4s %16s %16s %16s %16s %16s %16s %16s"
+          % ("arm", "n", "new_total", "per100", "valid", "distinct_pos", "accepted",
+             "probe_valid", "travel"))
     ref = last.get("Rec-F", [])
     for arm in arms:
         L = last[arm]
-        print("%-16s %4d %16s %16s %16s %16s %16s"
+        runs = sorted({r["run"] for r in L})
+        print("%-16s %4d %16s %16s %16s %16s %16s %16s %16s"
               % (arm, len(L), fmt(vals(L, "new_total")), fmt(vals(L, "fix100_new_total")),
                  fmt(vals(L, "sample_val", 100.0)), fmt([c[0] for c in counts[arm]]),
-                 fmt([c[1] for c in counts[arm]])), flush=True)
+                 fmt([c[1] for c in counts[arm]]),
+                 fmt([100 * log_mean(QM9 / r, "probe_valid") for r in runs]),
+                 fmt([log_mean(QM9 / r, "travel") for r in runs])), flush=True)
         if arm != "Rec-F" and ref:
             for key in ("new_total", "fix100_new_total", "sample_val"):
                 log_welch("%s - Rec-F %s" % (arm, key), vals(L, key), vals(ref, key))
@@ -437,7 +439,7 @@ REJECTION_COLORS = ("#D7352A", "#8A3FFC", "#2A7FD7", "#2E8B57")
 def rejection_figure(out=None, window=20):
     out = out or FIG / "qm9_rejection.png"
     data, args = {}, {}
-    for d in sorted(QM9.glob("v11_ours_s*")):
+    for d in sorted(QM9.glob("qm9_s*")):
         log = d / "log.txt"
         if not log.exists():
             continue
@@ -450,7 +452,7 @@ def rejection_figure(out=None, window=20):
             data[d.name] = np.array(rec)
             args[d.name] = yaml.safe_load((d / "args.yaml").read_text())
     if not data:
-        print("no v11_ours log with dgamma")
+        print("no qm9_s* log with dgamma")
         return
 
     pooled_n, pooled_zero = 0, 0
@@ -585,54 +587,6 @@ def scaling_figure(out=None, it=IT, tau=0.2):
     finish(fig, out)
 
 
-def alpha_figure(out=None, nfe=MATCH_NFE, its=(0, 25, 50, 75, 100, 125)):
-    out = out or FIG / ("qm9_alpha_nfe%d_b%d.png" % (nfe, NFE_BUDGET))
-    rows = [r for r in qm9_rows() if r["arm"] == "Expanse" and r.get("nfe_per_sample") == nfe]
-    if not rows:
-        print("warning: no Expanse rows at %d NFE, budget %d" % (nfe, NFE_BUDGET))
-        return
-    full = set(ALPHAS_FULL)
-    kept = [i for i in its if full <= {r["alpha"] for r in rows if r["it"] == i}]
-    if not kept:
-        print("warning: no iteration has the full alpha ladder %s" % (ALPHAS_FULL,))
-        return
-    print("alpha figure: iterations %s, alphas %s" % (kept, sorted(full)))
-    dropped = [i for i in its if i not in kept]
-    if dropped:
-        print("  incomplete ladder at iterations %s, omitted" % dropped)
-
-    al = sorted(full)
-    keys = resolve_keys(rows, ["Expanse"], CORE_KEYS)
-    shades = plt.cm.viridis(np.linspace(0.15, 0.8, len(kept)))
-
-    def mean_at(i, a, key, scale):
-        return mean_sd(vals([r for r in rows if r["it"] == i and r["alpha"] == a], key, scale))[0]
-
-    fig, ax = grid(2, 4, title="%d NFE per sample, %d NFE per cell" % (nfe, NFE_BUDGET))
-    ax = ax.ravel()
-    for j, (key, ylab, scale, title) in enumerate(keys):
-        for c, i in zip(shades, kept):
-            ax[j].plot(al, [mean_at(i, a, key, scale) for a in al], lw=LW, marker="o", ms=4,
-                       color=c, label="iter %d" % i)
-        if key in LOG_KEYS:
-            ax[j].set_yscale("log")
-        frame(ax[j], chr(97 + j), title, r"$\alpha$", ylab)
-    k = len(keys)
-    for c, i in zip(shades, kept):
-        x = [mean_at(i, a, "new_total", 1.0) for a in al]
-        y = [mean_at(i, a, "sample_val", 100.0) for a in al]
-        ax[k].plot(x, y, lw=LW, marker="o", ms=4, color=c)
-        for a, xx, yy in zip(al, x, y):
-            if np.isfinite(xx) and np.isfinite(yy):
-                ax[k].annotate("%g" % a, (xx, yy), textcoords="offset points", xytext=(3, 3),
-                               fontsize=6.5)
-    frame(ax[k], chr(97 + k), r"Frontier traced by $\alpha$", r"New clusters ($\tau$=0.2)",
-          "Validity (%)")
-    ax[k + 1].axis("off")
-    inset_legend(ax[0], None, "best", ncol=2)
-    finish(fig, out)
-
-
 # ---------------------------------------------- fingerprint space diagnostic
 
 def _pack(fps):
@@ -655,7 +609,7 @@ def collect_fps(dom, run, ck, nfe, n_draw, batch, dev):
     from expanse.core_qm9 import QM9DriftGenerator
     from expanse.evaluate_qm9 import sample_nfe
 
-    blob = torch.load(ck, map_location=dev)
+    blob = torch.load(ck, map_location=dev, weights_only=False)
     env, gen = None, None
     if "vf" in blob:
         gen = QM9DriftGenerator(dom.base)
@@ -837,9 +791,9 @@ def audit(budget=NFE_BUDGET):
         print("%-22s nfe=%-4s seeds=%-10s iters=%s" % (arm, f, s, its))
 
 
-def table(budget=NFE_BUDGET, it=IT, nfes=LOW_NFE):
+def table(budget=NFE_BUDGET, it=IT, nfes=(1, 4, 100)):
     rows = qm9_rows(budget, verbose=True)
-    shown = [a for a in BUDGET_ARMS if any(r["arm"] == a for r in rows)]
+    shown = [a for a in TABLE_ARMS if any(r["arm"] == a for r in rows)]
     it = common_iter(rows, shown, it)
     if it is None:
         print("no shared iteration, table skipped")
@@ -866,8 +820,7 @@ def table(budget=NFE_BUDGET, it=IT, nfes=LOW_NFE):
 
 FIGURES = (("panel", panel_figure), ("factorial", factorial_figure),
            ("rejection", rejection_figure), ("iters", iterations_figure),
-           ("budget", budget_figure), ("cost", cost_figure), ("scaling", scaling_figure),
-           ("alpha", alpha_figure))
+           ("budget", budget_figure), ("cost", cost_figure), ("scaling", scaling_figure))
 
 
 def main():
@@ -879,7 +832,8 @@ def main():
     if which in ("audit", "all"):
         audit()
     if which in ("table", "all"):
-        table()
+        for it in (0, IT, 200):
+            table(it=it)
     for name, fn in FIGURES:
         if which in (name, "all"):
             fn()

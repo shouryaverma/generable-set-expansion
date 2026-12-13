@@ -39,6 +39,8 @@ class MoleculeProblemSetup(ProblemSetup[DDGraph]):
             self._base_model = QM9BaseModel(device=device)
         elif dataset == "geom_drugs":
             self._base_model = GEOMBaseModel(device=device)
+            if args.get("n_max") is not None:
+                truncate_sizes(self._base_model, int(args["n_max"]))
         else:
             raise ValueError(f"Unknown dataset: {dataset}")
 
@@ -54,8 +56,8 @@ class MoleculeProblemSetup(ProblemSetup[DDGraph]):
         return self._base_model
 
     def _is_mol_valid(self, mol: Chem.Mol) -> bool:
-        return is_valid(mol) and is_not_fragmented(mol)
-
+        return mol is not None and passes_graph_checks(mol) and is_valid(mol)
+    
     def validity(self, samples: DDGraph, kwargs: dict) -> torch.Tensor:
         valids = torch.ones(len(samples), dtype=torch.bool)
 
@@ -301,7 +303,45 @@ class GEOMDrugsProblemSetup(MoleculeProblemSetup):
     def __init__(self, args: dict, device: Optional[torch.device] = None):
         super().__init__(dataset="geom_drugs", args=args, device=device)
 
+    @classmethod
+    def add_args(cls, parser: ArgumentParser):
+        super().add_args(parser)
+        parser.add_argument("--n_max", type=int, default=None)
 
+
+def truncate_sizes(base, n_max):
+    """Cuts the teacher's atom-count distribution at n_max, so that every sample has at most
+    n_max atoms."""
+    model = base.model
+    p = model.n_atoms_dist.probs.clone()
+    counts = model.n_atoms_map.to(p.device)
+    kept = float(p[counts <= n_max].sum())
+    p[counts > n_max] = 0.0
+    model.n_atoms_dist = torch.distributions.Categorical(probs=p / p.sum())
+    drawn = model.sample_n_atoms(4096)
+    print("atom counts %d to %d, mass kept at n <= %d: %.3f, drawn max %d mean %.1f"
+          % (int(counts.min()), int(counts.max()), n_max, kept, int(drawn.max()),
+             float(drawn.float().mean())), flush=True)
+    if int(drawn.max()) > n_max:
+        raise RuntimeError("size truncation has no effect: sample_n_atoms drew %d > %d"
+                           % (int(drawn.max()), n_max))
+
+def passes_graph_checks(mol: Chem.Mol) -> bool:
+    """Tests on the bond graph, made before the RDKit validity check, which segfaults on a dense
+    bond graph such as a 1-step teacher sample. A molecule with an atom bonded to more atoms than
+    its largest valence plus a margin of 3 for its charge, or with more than one fragment, fails
+    is_valid or is_not_fragmented anyway, so the verdict of is_valid(mol) and
+    is_not_fragmented(mol) does not depend on these tests."""
+    try:
+        table = Chem.GetPeriodicTable()
+        for a in mol.GetAtoms():
+            top = max(table.GetValenceList(a.GetAtomicNum()))
+            if top > 0 and a.GetDegree() > top + 3:
+                return False
+        return bool(is_not_fragmented(mol))
+    except Exception:
+        return False
+    
 def relax_positions(g: dgl.DGLGraph, atom_type_map: list[str], alg: str = "mmff") -> dgl.DGLGraph:
     g_relaxed = g.clone()
 
@@ -318,7 +358,7 @@ def relax_positions(g: dgl.DGLGraph, atom_type_map: list[str], alg: str = "mmff"
         g_relaxed.edata["e_1"] = g_relaxed.edata["e_t"]
 
     mol = SampledMolecule(g_relaxed, atom_type_map).rdkit_mol
-    if mol is None or not is_valid(mol):
+    if mol is None or not passes_graph_checks(mol) or not is_valid(mol):
         return g
 
     if alg == "mmff":

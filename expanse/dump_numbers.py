@@ -3,8 +3,7 @@
 Numbers behind the 2D figures, from the arms expanse.figures_toy draws.
 
 CUDA_VISIBLE_DEVICES="" pixi run --frozen --no-install python -m expanse.dump_numbers <section> [bound]
-sections: results paradigms steps invariance mechanism ablations controls sweeps threshold
-          density all
+sections: results paradigms steps ablations frontier threshold density all
 '''
 import sys
 
@@ -12,26 +11,19 @@ import numpy as np
 from scipy.stats import binomtest
 
 from expanse.evaluate import THRESHOLDS
-from expanse.figures import (ACTFLOW_NFES, NPTS, TAU, Arm, group_stats, island_queries, mean_sd,
-                           metrics, pre_dirs, seed_bound, welch)
-from expanse.figures_toy import (ABL_ARMS, ABL_PARADIGMS, AF1, AF10, AF100, AF13, BOXES,
-                               CONTROL_ARMS, CONTROL_GAPS, DENSITY_METHODS, DENSITY_REFS, DRIFT,
-                               DRIFT_ALPHA, FLOW1, FLOW10, FLOW100, GAPS, GAPS_DENSITY,
-                               GENBO_VARIANTS, INV_COVERS, INV_GAPS, INV_TESTS, MECH_ARMS,
-                               MECH_GAPS, PARADIGMS, PRIMING, PRIORS, PUSH_ARMS, PUSH_GAPS, REC,
-                               RESULT_ROWS, STEP_FLOWS, STEP_GAPS, SUB, SWEEPS, THRESHOLD_ARMS,
-                               af_steps, box_dirs, genbo_arm, inv_arm, prior_arm, reach_groups)
+from expanse.figures import (ACTFLOW_NFES, NPTS, TAU, Arm, group_stats, log_mean, mean_sd,
+                           metrics, pre_dirs, welch)
+from expanse.figures_toy import (ABL_ARMS, ABL_SETTINGS, AF1, AF100, AF13, BOXES,
+                               DENSITY_METHODS, DENSITY_REFS, DRIFT, FLOW1, FRONTIER_ARMS, GAPS,
+                               GAPS_DENSITY, GENBO_VARIANTS, PARADIGMS, PRIMING, PRIORS, REC,
+                               RESULT_ARMS, STEP_GAPS, STEP_ONE, SUB, THRESHOLD_ARMS, af_steps,
+                               box_dirs, genbo_arm, prior_arm)
 
 NAN = float("nan")
 WIDTH = 58
 
 RESULT_TESTS = ((DRIFT, AF1), (DRIFT, AF100), (DRIFT, AF13), (DRIFT, REC["drift"]),
-                (DRIFT_ALPHA, AF100), (PRIMING, AF1), (PRIMING, REC["priming"]),
-                (FLOW1, AF1), (FLOW10, AF10), (FLOW100, AF100))
-MECH_TESTS = (("Marginal, mixture", "Marginal"),
-              ("Marginal, mixture", "No marginal, mixture"),
-              ("Marginal", "No marginal"))
-PUSH_TESTS = (("Probe + mixture", "Probe"), ("Rec-F + mixture", "Rec-F"), ("Probe", "Rec-F"))
+                (PRIMING, AF1), (PRIMING, REC["priming"]), (FLOW1, AF1), (FLOW1, REC["flow1"]))
 
 
 def pm(v):
@@ -58,35 +50,29 @@ def compare(tag, a, b, keys=("cov", "island", "val")):
 
 
 def results():
-    print("=" * 24, "RESULTS, tau %.2f" % TAU)
-    above = []
-    for g in GAPS:
-        pre = [metrics(d, "pretrained.pt", TAU, 1.0, NPTS, gap=g) for d in pre_dirs("drift")]
-        if pre:
-            print("%-*s n=%d total %s comp %s"
-                  % (WIDTH, "gap %.1f  Pre-trained" % g, len(pre),
-                     pm([100 * m["cov"] for m in pre]), pm([100 * m["island"] for m in pre])))
-        st = {}
-
-        def get(a):
-            if a.label not in st:
-                st[a.label] = a.stats(g)
-            return st[a.label]
-
-        for _, arms in RESULT_ROWS:
-            for a in arms:
-                if a.label not in st:
-                    show("gap %.1f  %s" % (g, a.label), get(a))
-        for x, y in RESULT_TESTS:
-            compare("gap %.1f  %s - %s" % (g, x.label, y.label), get(x), get(y))
-        e = get(DRIFT)
-        af = [s for s in (get(AF100), get(AF13)) if s is not None]
-        if e is not None and af:
-            above.append(mean_sd(e["cov"])[0] > max(mean_sd(s["cov"])[0] for s in af))
-    if above:
-        k = int(sum(above))
-        print("Drifting total above the better ActFlow at 100 steps at %d of %d gaps, "
-              "sign test p %.4f" % (k, len(above), binomtest(k, len(above), 0.5).pvalue))
+    for tau in (TAU, 0.01):
+        print("=" * 24, "RESULTS, tau %.2f" % tau)
+        above = []
+        for g in GAPS:
+            pre = [metrics(d, "pretrained.pt", tau, 1.0, NPTS, gap=g) for d in pre_dirs("drift")]
+            if pre:
+                print("%-*s n=%d total %s comp %s"
+                      % (WIDTH, "gap %.1f  Pre-trained" % g, len(pre),
+                         pm([100 * m["cov"] for m in pre]), pm([100 * m["island"] for m in pre])))
+            st = {a.label: a.stats(g, tau) for a in RESULT_ARMS}
+            for a in RESULT_ARMS:
+                if st[a.label] is not None:
+                    show("gap %.1f  %s" % (g, a.label), st[a.label])
+            for x, y in RESULT_TESTS:
+                compare("gap %.1f  %s - %s" % (g, x.label, y.label), st[x.label], st[y.label])
+            e = st[DRIFT.label]
+            af = [s for s in (st[AF100.label], st[AF13.label]) if s is not None]
+            if e is not None and af:
+                above.append(mean_sd(e["cov"])[0] > max(mean_sd(s["cov"])[0] for s in af))
+        if above:
+            k = int(sum(above))
+            print("Drifting total above the better ActFlow at 100 steps at %d of %d gaps, "
+                  "sign test p %.4f" % (k, len(above), binomtest(k, len(above), 0.5).pvalue))
 
 
 def paradigms():
@@ -108,90 +94,42 @@ def steps():
     for g in STEP_GAPS:
         for k in ACTFLOW_NFES:
             show("gap %.1f  ActFlow (w=100), %d steps" % (g, k), af_steps(k).stats(g))
-        for _, m, rec in STEP_FLOWS:
-            show("gap %.1f  %s" % (g, m.label), m.stats(g))
-            show("gap %.1f  %s" % (g, rec.label), rec.stats(g))
-        show("gap %.1f  %s" % (g, DRIFT.label), DRIFT.stats(g))
-        show("gap %.1f  %s" % (g, PRIMING.label), PRIMING.stats(g))
-
-
-def invariance():
-    print("=" * 24, "INVARIANCE")
-    for g in INV_GAPS:
-        for p in PARADIGMS:
-            st = {}
-            for c, label in INV_COVERS:
-                a = inv_arm(p.key, c)
-                if a is None:
-                    continue
-                st[c] = a.stats(g)
-                show("gap %.1f  %s %s" % (g, p.name, label), st[c])
-            show("gap %.1f  %s" % (g, p.actflow.label), p.actflow.stats(g))
-            for x, y in INV_TESTS:
-                if x in st and y in st:
-                    compare("gap %.1f  %s %s - %s" % (g, p.name, x, y), st[x], st[y],
-                            ("cov", "island"))
-
-
-def mechanism():
-    print("=" * 24, "PULL MARGINAL AND MIXTURE")
-    for g in MECH_GAPS:
-        st = {a.label: a.stats(g) for a in MECH_ARMS}
-        for a in MECH_ARMS:
-            show("gap %.1f  %s" % (g, a.label), st[a.label])
-        for x, y in MECH_TESTS:
-            compare("gap %.1f  %s - %s" % (g, x, y), st[x], st[y])
-    print("-- Priming covers, rejections through unbalanced OT")
-    for g in PUSH_GAPS:
-        st = {a.label: a.stats(g) for a in PUSH_ARMS}
-        for a in PUSH_ARMS:
-            show("gap %.1f  Priming %s" % (g, a.label), st[a.label])
-        show("gap %.1f  %s" % (g, AF1.label), AF1.stats(g))
-        for x, y in PUSH_TESTS:
-            compare("gap %.1f  Priming %s - %s" % (g, x, y), st[x], st[y])
-
-
-def ablations():
-    print("=" * 24, "ABLATIONS, gap 2")
-    show("%s" % AF1.label, AF1.stats(2.0))
-    for p in ABL_PARADIGMS:
-        full = Arm("Full probe", p.key).stats(2.0)
-        for token, label in ABL_ARMS:
-            s = full if token is None else Arm(label, p.key, token).stats(2.0)
-            show("%s  %s" % (p.name, label), s)
-            if token is not None:
-                compare("%s  %s - Full probe" % (p.name, label), s, full, ("cov", "island"))
-
-
-def controls():
-    print("=" * 24, "PROBE DIRECTION CONTROLS")
-    for g in CONTROL_GAPS:
-        for a in CONTROL_ARMS:
+        for a in STEP_ONE:
             show("gap %.1f  %s" % (g, a.label), a.stats(g))
 
+def ablations():
+    for tau in (TAU, 0.01):
+        print("=" * 24, "ABLATIONS, tau %.2f" % tau)
+        for key, name, gap in ABL_SETTINGS:
+            tag = "%s gap %.1f" % (name, gap)
+            full = Arm("Full method", key).stats(gap, tau)
+            show("%s  %s" % (tag, AF1.label), AF1.stats(gap, tau))
+            for token, label in ABL_ARMS:
+                a = Arm(label, key, token)
+                s = full if token is None else a.stats(gap, tau)
+                if s is None:
+                    continue
+                show("%s  %s" % (tag, label), s)
+                if tau == TAU:
+                    ds = a.dirs(gap)
+                    print("%-*s travel %s  probe validity %s" % (
+                        WIDTH, "", pm([log_mean(d, "travel") for d in ds]),
+                        pm([100 * log_mean(d, "probe_valid") for d in ds])))
+                if token is not None:
+                    compare("%s  %s - full" % (tag, label), s, full)
 
-def sweeps(with_bound):
-    print("=" * 24, "SWEEPS, gap 2, alpha 1, tau %.2f" % TAU)
-    found, missed = [], []
-    for pat, xkey, _, name in SWEEPS:
-        groups = reach_groups(pat % "2.0", xkey)
-        for x in sorted(groups):
-            ds = groups[x]
-            comp = [100 * metrics(d, "last.pt", TAU, 1.0, NPTS, gap=2.0)["island"] for d in ds]
-            ret = [island_queries(d, 2.0) for d in ds]
-            text = "%-6s %6.3f n=%d comp %s retained %s" % (name, x, len(ds), pm(comp), pm(ret))
-            if with_bound:
-                b = [seed_bound(d, 2.0) for d in ds]
-                text += " bound %s ratio %.2f" % (pm(b), np.nanmean(b) / max(np.mean(ret), 1e-9))
-                for bb, cc in zip(b, comp):
-                    if np.isfinite(bb):
-                        (found if cc > 0 else missed).append(bb)
-            print(text, flush=True)
-    if with_bound:
-        print("runs with zero component coverage: %d, largest bound %.2f"
-              % (len(missed), max(missed) if missed else NAN))
-        print("runs with component coverage: %d, smallest bound %.2f"
-              % (len(found), min(found) if found else NAN))
+
+def frontier():
+    print("=" * 24, "FRONTIER")
+    for a in FRONTIER_ARMS:
+        for g in GAPS:
+            ds = a.dirs(g)
+            if not ds:
+                continue
+            print("%-*s n=%d travel %s  probe validity %s" % (
+                WIDTH, "gap %.1f  %s" % (g, a.label), len(ds),
+                pm([log_mean(d, "travel") for d in ds]),
+                pm([100 * log_mean(d, "probe_valid") for d in ds])))
 
 
 def threshold():
@@ -230,9 +168,8 @@ def density():
 
 
 SECTIONS = (("results", results), ("paradigms", paradigms), ("steps", steps),
-            ("invariance", invariance), ("mechanism", mechanism), ("ablations", ablations),
-            ("controls", controls), ("sweeps", lambda: sweeps("bound" in sys.argv[2:])),
-            ("threshold", threshold), ("density", density))
+            ("ablations", ablations), ("frontier", frontier), ("threshold", threshold),
+            ("density", density))
 
 
 def main():

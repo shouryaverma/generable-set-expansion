@@ -16,9 +16,11 @@ nothing to it, because a Vendi score at a different n is a different quantity.
 
 python -m expanse.evaluate_qm9 score \
     --out experiments/results/qm9/qm9_budget.json \
-    --nfe 4 --nfe_budget 16000 --teacher \
-    --dirs experiments/qm9/v11_ours_s{0,1,2,3} experiments/qm9/v11_recf_s{0,1,2,3} \
-    --actflow_dirs experiments/qm9/v3_actflow_s{0,1,2} experiments/qm9/v11_af0_s{0,1,2}
+    --nfe 1,4 --nfe_budget 16000 --teacher \
+    --dirs experiments/qm9/qm9_s{0,1,2} experiments/qm9/qm9_rec_s{0,1,2}
+python -m expanse.evaluate_qm9 score \
+    --out experiments/results/qm9/qm9_budget_af.json \
+    --nfe 1,4,100 --nfe_budget 16000 --actflow_dirs experiments/qm9/af_w10_s{0,1,2}
 python -m expanse.evaluate_qm9 scaling
 python -m expanse.evaluate_qm9 saturation
 python -m expanse.evaluate_qm9 geometry
@@ -39,7 +41,16 @@ from diffusiongym.molecules import DDGraph, QM9BaseModel
 from diffusiongym.rewards import DummyReward
 from expanse.core_qm9 import QM9Domain, QM9DriftGenerator, project_target
 
-TAUS = (0.15, 0.2, 0.3, 0.4, 0.5)
+class QM9Task:
+
+    def domain(self, a, dev):
+        return QM9Domain(dev, geometry_opt=a.mol_geometry_opt)
+
+    def generator(self, dom):
+        return QM9DriftGenerator(dom.base)
+
+    def base_model(self, a, dev):
+        return QM9BaseModel(device=dev)
 
 
 # ---------------------------------------------------------------------------
@@ -178,12 +189,12 @@ def metrics_of(dom, mols, n_graphs):
     return dom.metrics_from_mols(mols, n_graphs, len(mols), new_centers=[])
 
 
-def empty_metrics():
+def empty_metrics(dom):
     """What a cell that produced no valid molecule is worth. These are genuine
     zeros at this budget, not missing data, and recording them keeps the arm on
     the axis instead of leaving a gap that reads as untested."""
     m = {"vendi": 0.0, "new_total": 0.0, "ref_frac": 0.0, "outside": 0.0}
-    m.update({"cov%g" % t: 0.0 for t in TAUS})
+    m.update({"cov%g" % t: 0.0 for t in dom.CLUSTER_TAUS})
     return m
 
 
@@ -192,7 +203,8 @@ def scaling_fit(dom, mols, marks, n_graphs, n_draw, nfe, full, fits):
     The exponent is the growth rate of coverage in compute, which is the
     quantity the few-step claim is about; fitting it over prefixes costs no
     extra sampling."""
-    xs, ys = [], {t: [] for t in TAUS}
+    taus = dom.CLUSTER_TAUS
+    xs, ys = [], {t: [] for t in taus}
     for f in sorted(set(fits)):
         d = max(1, int(round(f * n_draw)))
         nv = valids_at(marks, d)
@@ -203,12 +215,12 @@ def scaling_fit(dom, mols, marks, n_graphs, n_draw, nfe, full, fits):
         else:
             m = metrics_of(dom, mols[:nv], int(round(n_graphs * d / n_draw)))
         xs.append(d * nfe)
-        for t in TAUS:
+        for t in taus:
             ys[t].append(max(float(m.get("cov%g" % t, 0.0)), 1.0))
     out = {}
     if len(xs) >= 2:
         lx = np.log(xs)
-        for t in TAUS:
+        for t in taus:
             slope, inter = np.polyfit(lx, np.log(ys[t]), 1)
             out["exp%g" % t] = float(slope)
             out["pref%g" % t] = float(np.exp(inter))
@@ -235,9 +247,9 @@ def score_cell(dom, gen, env, nfe, a, dev, alpha=1.0, rng=None):
         r["draws_per_valid"] = n_draw / n_valid
         r["nfe_per_valid"] = nfe_total / n_valid
 
-    full = metrics_of(dom, mols, n_graphs) or empty_metrics()
+    full = metrics_of(dom, mols, n_graphs) or empty_metrics(dom)
     r.update(full)
-    for t in TAUS:
+    for t in dom.CLUSTER_TAUS:
         k = "cov%g" % t
         if k in r:
             r["covper%g" % t] = 1e4 * float(r[k]) / nfe_total
@@ -249,7 +261,7 @@ def score_cell(dom, gen, env, nfe, a, dev, alpha=1.0, rng=None):
     for n in sizes:
         if n_valid == 0:
             # No molecules is zero diversity at every size, not missing data.
-            for k, v in empty_metrics().items():
+            for k, v in empty_metrics(dom).items():
                 r["fix%d_%s" % (n, k)] = v
             continue
         if n_valid < n:
@@ -265,12 +277,12 @@ def score_cell(dom, gen, env, nfe, a, dev, alpha=1.0, rng=None):
     return r
 
 
-def actflow_env(ckpt, nfe, dev):
+def actflow_env(task, a, ckpt, nfe, dev):
     """ActFlow saves a plain base_model state dict. It must not be loaded into
-    QM9Domain.base, which QM9DriftGenerator and the feature extractor wrap."""
-    m = QM9BaseModel(device=dev)
+    the domain's base, which the generator and the feature extractor wrap."""
+    m = task.base_model(a, dev)
     m.model.eval()
-    m.load_state_dict(torch.load(ckpt, map_location=dev))
+    m.load_state_dict(torch.load(ckpt, map_location=dev, weights_only=False))
     return m, construct_env(m, DummyReward(), nfe)
 
 
@@ -293,6 +305,8 @@ def emit(out, row, meta, path):
 def checkpoints(d, drift):
     out = []
     for ck in sorted((d / "checkpoints").glob("*.pt")):
+        if drift and ck.name == "ckpt_0.pt":
+            continue
         if ck.name.startswith("ckpt_") or ck.name == "last.pt" or (drift and ck.name == "pretrained.pt"):
             out.append(ck)
     return out
@@ -308,9 +322,9 @@ def cell_rng(*keys):
     return np.random.default_rng(s)
 
 
-def score(a):
+def score(a, task):
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dom = QM9Domain(dev, geometry_opt=a.mol_geometry_opt)
+    dom = task.domain(a, dev)
     n_ref = dom.build_reference(a.ref_pool, n=a.ref_n, radius=a.ref_radius,
                                 cache=a.ref_cache)
     print("reference packing: %d centers at radius %.2f" % (n_ref, a.ref_radius),
@@ -325,7 +339,7 @@ def score(a):
     if a.teacher:
         for nfe in sorted(set(nfes + [a.teacher_nfe])):
             print("=== teacher / nfe %d ===" % nfe, flush=True)
-            t = QM9BaseModel(device=dev)
+            t = task.base_model(a, dev)
             t.model.eval()
             env = construct_env(t, DummyReward(), nfe)
             rng = cell_rng(a.seed, "teacher", nfe)
@@ -334,11 +348,11 @@ def score(a):
             del t, env
             torch.cuda.empty_cache()
 
-    gen = QM9DriftGenerator(dom.base)
+    gen = task.generator(dom)
     for d in a.dirs:
         d = Path(d)
         for ck in checkpoints(d, drift=True):
-            blob = torch.load(ck, map_location=dev)
+            blob = torch.load(ck, map_location=dev, weights_only=False)
             if "vf" not in blob:
                 print("%s/%s: not a drift checkpoint, skipping" % (d.name, ck.name))
                 continue
@@ -357,7 +371,7 @@ def score(a):
     for d in a.actflow_dirs:
         d = Path(d)
         for ck in checkpoints(d, drift=False):
-            blob = torch.load(ck, map_location=dev)
+            blob = torch.load(ck, map_location=dev, weights_only=False)
             if "vf" in blob:
                 print("%s/%s: drift checkpoint in actflow_dirs, skipping"
                       % (d.name, ck.name))
@@ -366,7 +380,7 @@ def score(a):
             for nfe in nfes:
                 print("=== %s / %s / nfe %d ===" % (d.name, ck.name, nfe),
                       flush=True)
-                m, env = actflow_env(ck, nfe, dev)
+                m, env = actflow_env(task, a, ck, nfe, dev)
                 rng = cell_rng(a.seed, d.name, ck.name, nfe)
                 emit(out, score_cell(dom, None, env, nfe, a, dev, rng=rng),
                      {"run": d.name, "ckpt": ck.name, "alpha": 1.0}, a.out)
@@ -596,19 +610,10 @@ def geometry(a):
         print("probe_h %.3f  L_h %.4f  kernel median %.4f  min %.4f"
               % (h, L, np.median(k), k.min()))
 
-
-# ---------------------------------------------------------------------------
-# Command line
-# ---------------------------------------------------------------------------
-
-def main():
-    p = argparse.ArgumentParser(prog="python -m expanse.evaluate_qm9")
-    sub = p.add_subparsers(dest="cmd", required=True)
-
-    s = sub.add_parser("score")
+def score_parser(s):
     s.add_argument("--out", type=str,
                    default="experiments/results/qm9/qm9_budget.json")
-    s.add_argument("--nfe", type=str, default="2,3,4")
+    s.add_argument("--nfe", type=str, default="1,4")
     s.add_argument("--nfe_budget", type=int, default=16000)
     s.add_argument("--fits", type=str, default="0.25,0.5,1.0")
     s.add_argument("--batch", type=int, default=64)
@@ -627,6 +632,16 @@ def main():
     s.add_argument("--mol_geometry_opt", type=str, default="mmff")
     s.add_argument("--guarded_verify", action="store_true")
     s.add_argument("--seed", type=int, default=0)
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+def main():
+    p = argparse.ArgumentParser(prog="python -m expanse.evaluate_qm9")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    score_parser(sub.add_parser("score"))
 
     c = sub.add_parser("scaling")
     c.add_argument("--n", type=int, default=1000)
@@ -661,7 +676,7 @@ def main():
     g.add_argument("--cov_taus", type=str, default="0.15,0.2,0.85")
 
     a = p.parse_args()
-    {"score": score, "scaling": scaling, "saturation": saturation,
+    {"score": lambda a: score(a, QM9Task()), "scaling": scaling, "saturation": saturation,
      "geometry": geometry}[a.cmd](a)
 
 

@@ -32,8 +32,8 @@ from scipy.stats import ttest_ind
 
 from expanse.evaluate import (finished, run_kind, run_stats, sample_actflow, sample_density,
                             sample_drift)
-from expanse.core import (ToyDomain, build_domain, build_grid, grid_bounds, sample_counts,
-                          support_density, support_metrics)
+from expanse.core import (ToyDomain, build_grid, grid_bounds, sample_counts, support_density,
+                          support_metrics)
 
 ROOT = Path(__file__).resolve().parent.parent
 EXP = Path(os.environ.get("EXPANSE_EXP", ROOT / "experiments")).resolve()
@@ -70,7 +70,7 @@ C_RECF = "olivedrab"
 
 # One color per paradigm. ActFlow runs from light to dark purple with the number of steps.
 C_DRIFT = C_OURS
-C_PRIMING = "#E377C2"
+C_PRIMING = "#E69F00"
 C_FLOW1 = "#2CA02C"
 C_FLOW10 = "#17BECF"
 C_FLOW100 = "#1F77B4"
@@ -88,6 +88,9 @@ def _r(color):
     """Rec-F of a paradigm, the paradigm's color with a dotted line and open markers."""
     return dict(color=color, ls=":", marker="D", ms=4, mfc="white")
 
+def _e(color):
+    """Endpoint query in a paradigm, the paradigm's color with a dashed line and open circles."""
+    return dict(color=color, ls="--", marker="o", ms=4, mfc="white")
 
 STYLE = {
     "Pre-trained": _s(C_PRE, "--", "*"),
@@ -106,21 +109,26 @@ STYLE = {
     "Expanse": _s(C_OURS, "-", "s"),
     r"Expanse ($\alpha$=1.25)": _s(C_OURS_L, "--", "o"),
     "Expanse (no probe)": _s(C_OURS_L, "--", "o"),
-    "Drifting": _s(C_DRIFT, "-", "s"),
+    "Expanse Drifting": _s(C_DRIFT, "-", "s"),
     r"Drifting ($\alpha$=1.25)": _s(C_OURS_L, "--", "o"),
-    "Priming": _s(C_PRIMING, "-", "o"),
+    "Expanse Priming": _s(C_PRIMING, "-", "o"),
     "Flow": _s(C_FLOW100, "-", "D"),
-    "Flow, 1 step": _s(C_FLOW1, "-", "^"),
+    "Expanse Flow": _s(C_FLOW1, "-", "^"),
     "Flow, 10 steps": _s(C_FLOW10, "-", "v"),
     "Flow, 100 steps": _s(C_FLOW100, "-", "D"),
     # Rec-F, generic and per paradigm
     "Rec-F": _s(C_RECF, "-", "D"),
-    "Rec-F (drifting)": _r(C_DRIFT),
+    "Rec-F (drifting)": _r(C_OURS_L),
     "Rec-F (Priming)": _r(C_PRIMING),
     "Rec-F (flow)": _r(C_FLOW100),
     "Rec-F (flow, 1 step)": _r(C_FLOW1),
     "Rec-F (flow, 10 steps)": _r(C_FLOW10),
     "Rec-F (flow, 100 steps)": _r(C_FLOW100),
+    # the endpoint query in each paradigm
+    "Endpoint (drifting)": _e(C_DRIFT),
+    "Endpoint (Priming)": _e(C_PRIMING),
+    "Endpoint (flow, 1 step)": _e(C_FLOW1),
+    "Endpoint": _e(C_DRIFT),
     # covers of the invariance and mechanism figures
     "Rec-F + mixture": _s("darkseagreen", "-.", "o"),
     "Rec-F + probe": _s("darkorange", "--", "P"),
@@ -133,6 +141,7 @@ STYLE = {
     "No marginal": _s("silver", ":", "v"),
     # probe ablations and directions
     "Full probe": _s(C_OURS, "-", "s"),
+    "No mixture": _s("#FF7F0E", "-.", "P"),
     "Occupancy ascent": _s(C_OURS, "-", "s"),
     "No probe": _s(C_ABL_NP, ":", "x"),
     "Seed only": _s("#8C564B", "--", "o"),
@@ -154,6 +163,13 @@ STYLE = {
 def sty(label, **over):
     return {**STYLE[label], **over}
 
+# Drawing order. Each paradigm's own method sits above every baseline, drifting on top.
+TOP_ORDER = {"Expanse": 6.0, "Expanse Drifting": 6.0, "Expanse Priming": 5.5,
+             "Expanse Flow": 5.0}
+
+
+def zorder_of(label):
+    return TOP_ORDER.get(label, 3.0)
 
 # -------------------------------------------------------------- style, layout
 
@@ -243,15 +259,18 @@ def series(ax, label, xs, vals, dx=0.0, floor=False):
         return
     x, mu, sd = (np.asarray(v) for v in zip(*pts))
     lower = np.minimum(sd, 0.9 * mu) if floor else sd
-    ax.errorbar(x, mu, yerr=[lower, sd], lw=LW, capsize=CAP, **STYLE[label])
+    ax.errorbar(x, mu, yerr=[lower, sd], lw=LW, capsize=CAP, zorder=zorder_of(label),
+                **STYLE[label])
 
 
 def bar(ax, x, vals, width, color, points=True):
+    """Mean with one sample standard deviation, the lower bar clipped at zero."""
     vals = [v for v in vals if np.isfinite(v)]
     if not vals:
         return
     mu, sd = mean_sd(vals)
-    ax.bar(x, mu, width, yerr=sd, color=color, capsize=CAP)
+    ax.bar(x, mu, width, yerr=[[min(sd, mu)], [sd]], color=color, edgecolor="black",
+           linewidth=0.4, capsize=CAP)
     if points:
         ax.scatter([x] * len(vals), vals, s=3, c="black", zorder=4)
 
@@ -261,7 +280,7 @@ def point(ax, label, xs, ys):
     my, sy = mean_sd(ys)
     if np.isfinite(mx) and np.isfinite(my):
         ax.errorbar(mx, my, xerr=sx or None, yerr=sy or None, capsize=CAP,
-                    **sty(label, ls="none", ms=5))
+                    zorder=zorder_of(label), **sty(label, ls="none", ms=5))
 
 
 def reference(ax, label, value, x0=None, x1=None):
@@ -319,7 +338,6 @@ def welch(a, b):
     if len(a) < 2 or len(b) < 2:
         return np.nan, np.nan
     return float(np.mean(a) - np.mean(b)), float(ttest_ind(a, b, equal_var=False).pvalue)
-
 
 def fmt(v):
     return "%6.1f+-%5.1f" % mean_sd(v)
@@ -386,6 +404,23 @@ def last_logged(d, key):
             val = float(m.group(1))
     return val
 
+LOG_KEYS = {"probe_valid": ("probe_valid", "biased_valid")}
+
+
+def log_mean(d, key):
+    """Mean of key over every logged iteration of run d, nan when it was never logged. ActFlow
+    and flow runs log the validity of their queries as biased_valid."""
+    p = Path(d) / "log.txt"
+    if not p.exists():
+        return np.nan
+    text = p.read_text()
+    for k in LOG_KEYS.get(key, (key,)):
+        pat = re.compile(r"\b%s: ([-0-9.eE]+|nan)" % re.escape(k))
+        vals = [float(m.group(1)) for m in pat.finditer(text)]
+        vals = [v for v in vals if np.isfinite(v)]
+        if vals:
+            return float(np.mean(vals))
+    return np.nan
 
 # ------------------------------------------------- 2D sampling cache, metrics
 
@@ -508,13 +543,6 @@ class Arm:
 
 # ------------------------------------------------------- reach diagnostics
 
-def island_box(gap):
-    X, Y, _, island, _ = build_grid(gap)
-    lo, hi, bins = grid_bounds(gap)
-    half = 0.5 * (hi - lo) / bins
-    xs, ys = X[island], Y[island]
-    return xs.min() - half, xs.max() + half, ys.min() - half, ys.max() + half
-
 
 def island_queries(d, gap=2.0):
     """Accepted queries landing in the disconnected component, cached next to the histograms."""
@@ -532,27 +560,3 @@ def island_queries(d, gap=2.0):
     HCACHE.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps({"n": n, "mtime": stamp}))
     return n
-
-
-def seed_bound(d, gap=2.0, n=1_000_000):
-    """Expected number of probes whose seed lies within the travel of the island, over all rounds."""
-    d = Path(d)
-    args = load_args(d)
-    s = build_domain(args, torch.device("cpu")).scale
-    sh = args.get("probe_seed_h")
-    sigma = s * (sh if sh is not None and sh >= 0 else args["probe_h_max"])
-    travel = s * args["probe_steps"] * args["probe_step"]
-    x0, x1, y0, y1 = island_box(gap)
-    rng = np.random.default_rng(0)
-    total = 0.0
-    for c in CKPTS:
-        ck = d / "checkpoints" / ("ckpt_%d.pt" % c)
-        if not ck.exists():
-            return float("nan")
-        pts = sample_drift(d, args, n, ck.name, "model", 1.0)
-        lo, hi, _ = grid_bounds(gap)
-        pts = np.clip(pts + sigma * rng.standard_normal(pts.shape), lo, hi)
-        dx = np.maximum(np.maximum(x0 - pts[:, 0], pts[:, 0] - x1), 0.0)
-        dy = np.maximum(np.maximum(y0 - pts[:, 1], pts[:, 1] - y1), 0.0)
-        total += float(np.mean(np.hypot(dx, dy) <= travel)) * args["ckpt_every"]
-    return args["samples_per_iter"] * total
