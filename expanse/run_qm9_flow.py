@@ -7,16 +7,22 @@ The method queries through the probe with query selection (--probe_select) and f
 rejections in the mixture. Without --probe_select the query is the end of the probe path,
 --gamma_max 0 drops the rejections, and --no_uncertainty queries the model's own samples, which
 is Rec-F.
+
+Each run writes queries.pkl, the SMILES of the valid molecules it queried in every round. The
+SMILES keep the hydrogens as atoms, so they must be parsed with removeHs False to reproduce the
+fingerprints of the verifier's molecules.
 """
 import argparse
 import logging
 import math
+import pickle
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
 import yaml
+from rdkit import Chem
 from scipy.optimize import linear_sum_assignment
 from diffusiongym import construct_env
 from diffusiongym.molecules import DDGraph, QM9BaseModel
@@ -53,6 +59,7 @@ class _ProbeSample:
 
 class FlowLoop:
     gstat = (0.0, 0.0)
+    skipped = 0
 
     def __init__(self, a, dev):
         self.a, self.dev = a, dev
@@ -84,6 +91,7 @@ class FlowLoop:
         self.anchor_pool = None
         self.new_centers = []
         self.probe_rec = {}
+        self.query_smiles = []
         if a.ref_pool:
             self.dom.build_reference(a.ref_pool, n=a.ref_n, radius=a.ref_radius,
                                      cache=a.ref_cache)
@@ -269,9 +277,11 @@ class FlowLoop:
 
     def flow_loss(self, k):
         """Flow matching on positives of atom count k, the loss of adm.utils.train_coupled on
-        graphs. Each batch of positives is paired with prior draws of the same atom count by an
+        graphs. The targets are the hard decoded designs, as in the distillation and the
+        anchor. Each batch of positives is paired with prior draws of the same atom count by an
         exact assignment on the block-normalized vectors, so every verified design keeps equal
-        mass and the paired paths are close to straight. Rejections are not used."""
+        mass and the paired paths are close to straight. The time is drawn as in the
+        distillation, so the few-step heads are the ones trained. Rejections are not used."""
         a = self.a
         base = self.dom.base
         items = self.draw_items(self.pos_by_n, k, a.n_pos)
@@ -279,46 +289,48 @@ class FlowLoop:
             return None
         n = len(items)
         cls = type(items[0])
-        x1 = cls.collate(items).to(self.dev)
         n_atoms = torch.full((n,), int(k), dtype=torch.long, device=self.dev)
         x0, kw = base.sample_p0(n, n_atoms=n_atoms)
         x0, _ = base.preprocess(x0, **kw)
 
         with torch.no_grad():
+            x1 = project_target(cls.collate(items).to(self.dev))
             sl = self.slices(x1)
             v0, v1 = self.flatten(x0), self.flatten(x1)
             w = block_rms(torch.cat([v0, v1], 0), sl)
             cost = torch.cdist(apply_block_scale(v0, sl, w),
                                apply_block_scale(v1, sl, w)).pow(2).cpu().numpy()
         _, col = linear_sum_assignment(cost)
-        x1 = cls.collate([items[int(j)] for j in col]).to(self.dev)
+        x1 = project_target(cls.collate([items[int(j)] for j in col]).to(self.dev))
 
-        t = torch.rand(n, device=self.dev)
+        t = torch.rand(n, device=self.dev).pow(a.distill_t_power)
+        j = int(a.distill_t_zero_frac * n)
+        if j > 0:
+            t[:j] = 0.0
         xt = base.scheduler.alpha(x1, t) * x1 + base.scheduler.beta(x1, t) * x0
         return base.train_loss(x1, xt=xt, t=t).mean()
 
     def generated_loss(self, k, gamma, alpha):
         """The generated samples of one atom count are pulled to the positives and, at count
         ratio gamma, pushed from the rejections. The pull is the drifting loss, or for Priming
-        the optimal transport surrogate with a second draw as the repelling set. The drifting
-        field is evaluated on n_field generated samples of which the first n_gen carry the
-        gradient, so a small batch does not set the noise floor of the field."""
+        the optimal transport surrogate with a second draw and the rejections as the repelling
+        set. The field is evaluated on n_field generated samples of which the first n_gen carry
+        the gradient, so a small batch does not set the noise floor of the field."""
         a = self.a
         n_gen = self.n_gen_for(k)
-        n_field = max(n_gen, a.n_field) if a.consolidation == "drift" else n_gen
+        n_field = max(n_gen, a.n_field)
         c_n = int(round(n_field * gamma / (1.0 - gamma))) if gamma > 0 else 0
         pos = self.draw_bucket(self.pos_by_n, k, a.n_pos)
         if pos is None:
             return None
         neg = self.draw_bucket(self.neg_by_n, k, c_n) if c_n else None
 
-        n_atoms = torch.full((n_gen,), int(k), dtype=torch.long, device=self.dev)
-        gen, _ = self.sample_nfe(n_gen, a.expand_nfe, alpha=alpha, n_atoms=n_atoms, grad=True)
+        n_all = torch.full((n_field,), int(k), dtype=torch.long, device=self.dev)
+        gen, _ = self.sample_nfe(n_gen, a.expand_nfe, alpha=alpha, n_atoms=n_all[:n_gen], grad=True)
         extra = None
-        if n_field > n_gen:
-            n_more = torch.full((n_field - n_gen,), int(k), dtype=torch.long, device=self.dev)
+        if a.consolidation == "drift" and n_field > n_gen:
             extra, _ = self.sample_nfe(n_field - n_gen, a.expand_nfe, alpha=alpha,
-                                       n_atoms=n_more)
+                                       n_atoms=n_all[:n_field - n_gen])
 
         sl = self.slices(gen)
         v_gen = self.flatten(gen)
@@ -333,7 +345,7 @@ class FlowLoop:
 
         if a.consolidation == "priming":
             with torch.no_grad():
-                push, _ = self.sample_nfe(n_gen, a.expand_nfe, alpha=alpha, n_atoms=n_atoms)
+                push, _ = self.sample_nfe(n_field, a.expand_nfe, alpha=alpha, n_atoms=n_all)
                 z_push = apply_block_scale(self.flatten(push), sl, w)
             loss, info = priming_loss(z_gen, z_pos, z_push, z_neg,
                                       eps=a.ot_eps, iters=a.ot_iters)
@@ -356,7 +368,8 @@ class FlowLoop:
         """One consolidation step on one atom count, the count drawn in proportion to its share
         of the buffer. The anchor joins through its gradient, scaled to anchor_weight times the
         norm of the consolidation gradient, so it holds the few-step map without competing with
-        the consolidation whatever the scale of the two losses."""
+        the consolidation whatever the scale of the two losses. A step whose gradient is not
+        finite is skipped and counted."""
         a = self.a
         k = self.pick_bucket()
         if k is None:
@@ -385,7 +398,11 @@ class FlowLoop:
                 p.grad = w * p.grad if g is None else (g if p.grad is None else g + w * p.grad)
             self.anchor_val = float(at_loss)
             self.gstat = (n_main, n_anchor)
-        torch.nn.utils.clip_grad_norm_(self.params, 2.0)
+        gn = torch.nn.utils.clip_grad_norm_(self.params, 2.0)
+        if not bool(torch.isfinite(gn)):
+            self.opt.zero_grad(set_to_none=True)
+            self.skipped += 1
+            return None
         self.opt.step()
         return float(loss)
 
@@ -637,6 +654,7 @@ class FlowLoop:
         self.save(ck / "pretrained.pt")
 
         guided = not a.no_uncertainty
+        self.query_smiles = []
         for i in range(a.num_iters):
             t0 = time.perf_counter()
             s = self.sample(a.samples_per_iter, alpha=1.0, guided=guided)
@@ -645,6 +663,8 @@ class FlowLoop:
             with torch.no_grad():
                 f = self.dom.features(s.latent.to(self.dev), **s.kwargs)
             self.store(s, y.cpu(), f)
+            _, qm = self.dom.valid_mols(s.sample)
+            self.query_smiles.append([Chem.MolToSmiles(m) for m in qm])
             self.n_queries += len(y)
             self.n_accepted += int(y.sum())
             if guided:
@@ -664,6 +684,8 @@ class FlowLoop:
                         loss = r
 
             self.save(ck / "last.pt")
+            with open(a.dir / "queries.pkl", "wb") as fq:
+                pickle.dump(self.query_smiles, fq)
             if a.ckpt_every > 0 and i % a.ckpt_every == 0:
                 self.save(ck / f"ckpt_{i}.pt")
 
@@ -676,6 +698,7 @@ class FlowLoop:
                    f"dscale: {self.wstat[0]:.4f}, dgamma: {self.wstat[1]:.4f}, "
                    f"force_rms: {self.wstat[2]:.4f}, "
                    f"anchor: {self.anchor_val:.4f}, "
+                   f"skipped: {self.skipped}, "
                    f"gnorm: {self.gstat[0]:.4f}, gnorm_anchor: {self.gstat[1]:.4f}, "
                    f"travel: {self.probe_rec.get('travel', 0.0):.4f}, "
                    f"at_seed: {self.probe_rec.get('at_seed', 1.0):.4f}, "
@@ -723,7 +746,7 @@ def build_parser():
                    choices=["drift", "priming", "flow"])
     p.add_argument("--ot_eps", type=float, default=0.05)
     p.add_argument("--ot_iters", type=int, default=50)
-    
+
     # distillation anchor, holds the few-step map on the data manifold
     p.add_argument("--anchor_weight", type=float, default=0.5)
     p.add_argument("--anchor_batch", type=int, default=16)
@@ -752,7 +775,7 @@ def build_parser():
     p.add_argument("--probe_select", action="store_true")
     p.add_argument("--probe_chunk", type=int, default=32)
     p.add_argument("--probe_groups", type=int, default=1)
-    
+
     # verifier
     p.add_argument("--mol_geometry_opt", type=str, default="mmff")
 

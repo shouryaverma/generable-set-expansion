@@ -220,13 +220,16 @@ def drift_loss(
 # Priming consolidation: entropic optimal transport surrogate
 # ---------------------------------------------------------------------------
 
-def sinkhorn_plan(C: torch.Tensor, eps: float, iters: int, rho: float = math.inf) -> torch.Tensor:
-    """Entropic plan between uniform marginals. A finite rho relaxes both marginals by KL
-    at strength rho, so a pair at cost C carries mass of order exp(-C / (2 rho + eps)) and
-    a point with no partner in reach carries none."""
+def sinkhorn_plan(C: torch.Tensor, eps: float, iters: int, rho: float = math.inf,
+                  log_b: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Entropic plan between a uniform source marginal and the target marginal exp(log_b), which
+    is uniform when log_b is None. A finite rho relaxes both marginals by KL at strength rho, so
+    a pair at cost C carries mass of order exp(-C / (2 rho + eps)) and a point with no partner
+    in reach carries none."""
     n, m = C.shape
     log_a = torch.full((n,), -math.log(n), device=C.device, dtype=C.dtype)
-    log_b = torch.full((m,), -math.log(m), device=C.device, dtype=C.dtype)
+    if log_b is None:
+        log_b = torch.full((m,), -math.log(m), device=C.device, dtype=C.dtype)
     k = 1.0 if math.isinf(rho) else rho / (rho + eps)
     f = torch.zeros(n, device=C.device, dtype=C.dtype)
     g = torch.zeros(m, device=C.device, dtype=C.dtype)
@@ -237,10 +240,10 @@ def sinkhorn_plan(C: torch.Tensor, eps: float, iters: int, rho: float = math.inf
 
 
 def ot_cost(x: torch.Tensor, y: torch.Tensor, eps: float, iters: int,
-            rho: float = math.inf) -> torch.Tensor:
+            rho: float = math.inf, log_b: Optional[torch.Tensor] = None) -> torch.Tensor:
     C = 0.5 * (x[:, None, :] - y[None, :, :]).pow(2).sum(-1)
     with torch.no_grad():
-        P = sinkhorn_plan(C.detach(), eps, iters, rho)
+        P = sinkhorn_plan(C.detach(), eps, iters, rho, log_b)
     return (P * C).sum()
 
 
@@ -252,24 +255,31 @@ def priming_loss(
     eps: float = 0.05,
     iters: int = 50,
 ):
-    """OT(gen, pos) - OT(gen, push) - (n_neg / n_push) UOT(gen, neg)."""
+    """OT(gen, pos) - OT(gen, mix). The repelling set mix is the push draw carrying mass
+    1 - gamma and the rejections carrying mass gamma = n_neg / (n_push + n_neg), each spread
+    uniformly over its points. The repelling term is a balanced transport cost like the pull, so
+    its force vanishes when the generator matches the mixture of its own draw and the
+    rejections, which a separate unbalanced rejection term does not."""
+    n_push = len(push_gen)
     n_neg = 0 if neg is None else len(neg)
+    gamma = n_neg / (n_push + n_neg)
     with torch.no_grad():
         scale = torch.cdist(gen, pos).mean().clamp_min(1e-3)
-    pull = ot_cost(gen / scale, pos / scale, eps, iters)
-    repel = ot_cost(gen / scale, push_gen / scale, eps, iters)
-    loss = pull - repel
-    info = {"scale": scale,
-            "gamma": torch.tensor(n_neg / (len(push_gen) + n_neg), device=gen.device),
-            "pull": pull.detach(), "repel": repel.detach()}
+    x, y, q = gen / scale, pos / scale, push_gen / scale
+    log_b = None
     if n_neg:
-        with torch.no_grad():
-            d = torch.cdist(gen, push_gen).min(dim=1).values / scale
-            h = float((0.5 * d.pow(2)).median().clamp_min(1e-6))
-        reject = ot_cost(gen / scale, neg / scale, h, iters, rho=h)
-        loss = loss - (n_neg / len(push_gen)) * reject
-        info["reject"] = reject.detach()
-    return loss, info
+        q = torch.cat([q, neg / scale], 0)
+        log_b = torch.cat([
+            torch.full((n_push,), math.log((1.0 - gamma) / n_push),
+                       device=gen.device, dtype=gen.dtype),
+            torch.full((n_neg,), math.log(gamma / n_neg),
+                       device=gen.device, dtype=gen.dtype),
+        ])
+    pull = ot_cost(x, y, eps, iters)
+    repel = ot_cost(x, q, eps, iters, log_b=log_b)
+    info = {"scale": scale, "gamma": torch.tensor(gamma, device=gen.device),
+            "pull": pull.detach(), "repel": repel.detach()}
+    return pull - repel, info
 
 
 # ---------------------------------------------------------------------------

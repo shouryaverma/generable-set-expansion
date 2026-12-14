@@ -633,6 +633,56 @@ def score_parser(s):
     s.add_argument("--guarded_verify", action="store_true")
     s.add_argument("--seed", type=int, default=0)
 
+def reach(a):
+    """Chemical reach of the queries of finished runs, from the queries.pkl each run writes.
+    The first line is the number of clusters outside the reference found by the queries up to
+    each round. The rows after it are the cluster counts of N valid queries drawn at random from
+    the whole run, which is what a generator that matched the queries exactly would show in a
+    cell with N valid molecules, so it is the ceiling that consolidation can reach from what
+    was found."""
+    from rdkit import Chem
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dom = QM9Domain(dev)
+    dom.build_reference(a.ref_pool, n=a.ref_n, radius=a.ref_radius, cache=a.ref_cache)
+    sizes = [int(x) for x in a.sizes.split(",")]
+    marks = [int(x) for x in a.rounds.split(",")]
+    rng = np.random.default_rng(0)
+    params = Chem.SmilesParserParams()
+    params.removeHs = False
+    for d in a.dirs:
+        d = Path(d)
+        path = d / "queries.pkl"
+        if not path.exists():
+            print("%s: no queries.pkl, skipped" % d.name, flush=True)
+            continue
+        with open(path, "rb") as f:
+            rounds = pickle.load(f)
+        per_round = [[m for m in (Chem.MolFromSmiles(s, params) for s in r) if m is not None]
+                     for r in rounds]
+        flat = [m for r in per_round for m in r]
+        print("%s: %d rounds, %d valid queries, %d distinct"
+              % (d.name, len(rounds), len(flat), len({s for r in rounds for s in r})), flush=True)
+
+        centers, cum = [], {}
+        for k, r in enumerate(per_round):
+            dom.reference_metrics(
+                [GetMorganFingerprintAsBitVect(m, 2, nBits=2048) for m in r], centers)
+            if k + 1 in marks:
+                cum[k + 1] = len(centers)
+        print("  clusters outside the reference found by round: %s" % cum, flush=True)
+
+        for n in sizes:
+            if len(flat) < n:
+                print("  N %5d  fewer valid queries than N" % n, flush=True)
+                continue
+            idx = rng.choice(len(flat), n, replace=False)
+            fps = [GetMorganFingerprintAsBitVect(flat[int(i)], 2, nBits=2048) for i in idx]
+            out = dom.reference_metrics(fps, [])
+            print("  N %5d  cov0.2 %5.0f  cov0.3 %6.0f  new %6.0f  outside %.4f"
+                  % (n, dom.n_clusters(fps, 0.2), dom.n_clusters(fps, 0.3),
+                     out["new_total"], out["outside"]), flush=True)
+            
 # ---------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------
@@ -675,9 +725,18 @@ def main():
     g.add_argument("--thin_radii", type=str, default="0.25,0.6,1.0")
     g.add_argument("--cov_taus", type=str, default="0.15,0.2,0.85")
 
+    q = sub.add_parser("reach")
+    q.add_argument("--dirs", nargs="+", required=True)
+    q.add_argument("--sizes", type=str, default="1000,2000,3500")
+    q.add_argument("--rounds", type=str, default="50,100,150,200")
+    q.add_argument("--ref_pool", type=str, default="experiments/qm9/assets/qm9_pool_200k.pt")
+    q.add_argument("--ref_cache", type=str, default="experiments/qm9/assets/ref_r0.6.pkl")
+    q.add_argument("--ref_n", type=int, default=20000)
+    q.add_argument("--ref_radius", type=float, default=0.6)
+
     a = p.parse_args()
     {"score": lambda a: score(a, QM9Task()), "scaling": scaling, "saturation": saturation,
-     "geometry": geometry}[a.cmd](a)
+     "geometry": geometry, "reach": reach}[a.cmd](a)
 
 
 if __name__ == "__main__":
