@@ -5,6 +5,9 @@
 #                                 anchor set instead of the full pool (10 GB of RAM per process)
 #   bash jobs/geom.sh distill     distills the few-step generator from the pool and copies the best
 #                                 checkpoint to assets/distilled.pt
+#   bash jobs/geom.sh distill_pools  distills from the pool subsets of expanse/pool_subsets (5k, match,
+#                                 valid) into assets/distilled_<name>.pt and leaves distilled.pt alone
+#   bash jobs/geom.sh pool_test   4-step validity of distilled.pt and of the three subset students
 #   bash jobs/geom.sh archive     moves the runs of earlier code into experiments/geom/old
 #   bash jobs/geom.sh validate    seed 0 of the method and Rec-F for drift, Priming and flow
 #   bash jobs/geom.sh factorial   the method, Rec-F, endpoint, no mixture and Rec-F + mixture, seeds 0-2
@@ -45,6 +48,18 @@ distill)
   echo "$G/distill $FLOW --seed 0 $DISTILL" | PAR=1 queue
   cp $G/distill/checkpoints/distilled.pt $A/distilled.pt
   echo "wrote $A/distilled.pt" ;;
+distill_pools)
+  for n in 5k match valid; do
+    k=$(cat $A/geom_pool_$n.n)
+    echo "$G/distill_$n $FLOW --seed 0 $DISTILL --distill_pool $k --distill_pool_cache $A/geom_pool_$n.pt"
+  done | PAR=1 queue
+  for n in 5k match valid; do cp $G/distill_$n/checkpoints/distilled.pt $A/distilled_$n.pt; done
+  echo "wrote $A/distilled_{5k,match,valid}.pt" ;;
+pool_test)
+  for n in distilled distilled_5k distilled_match distilled_valid; do
+    echo "=== $n"
+    $PY -m expanse.diagnose_geom --ckpt $A/$n.pt --steps 4 --n_student 4000 --n_teacher 200
+  done ;;
 archive)
   mkdir -p $G/old
   shopt -s nullglob
