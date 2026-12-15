@@ -16,7 +16,7 @@
 #   bash jobs/qm9.sh factorial                 Rec-F, Rec-F + mixture, no mixture, endpoint and the method, seeds 0-2, one seed at a time
 #   bash jobs/qm9.sh paradigms                 flow and Priming, the method and Rec-F, seeds 0-2
 #   bash jobs/qm9.sh flow [seed]               flow, the method and Rec-F, seed 0 by default
-#   bash jobs/qm9.sh steps <paradigm:k> ...    the method and Rec-F of drift, prime or flow at k steps, seed 0, one pair per argument
+#   bash jobs/qm9.sh steps <paradigm:k[:seed]> ...   the method and Rec-F of drift, prime or flow at k steps, one pair per argument, seed 0 by default
 #   bash jobs/qm9.sh actflow                   released ActFlow at w=10, seeds 0-2
 #   bash jobs/qm9.sh score                     matched-compute scoring at 1 and 4 steps, ActFlow also at 100
 #   bash jobs/qm9.sh score_nfield              the same scoring of the nfield runs
@@ -111,8 +111,11 @@ flow)
   flow_arms ${2:-0} | PAR=1 queue ;;
 steps)
   shift
-  [ $# -gt 0 ] || { echo "usage: steps paradigm:k ..."; exit 2; }
-  for t in "$@"; do step_arms "${t%%:*}" "${t##*:}" 0; done | PAR=1 queue ;;
+  [ $# -gt 0 ] || { echo "usage: steps paradigm:k[:seed] ..."; exit 2; }
+  for t in "$@"; do
+    IFS=: read -r p k s <<< "$t"
+    step_arms "$p" "$k" "${s:-0}"
+  done | PAR=1 queue ;;
 actflow)
   for s in 0 1 2; do
     echo "$Q/af_w10_s$s $PY -m adm.task_agnostic qm9 gp --seed $s $AFQ"
