@@ -64,6 +64,7 @@ TABLE_ARMS = ("Rec-F", "Expanse", "Rec-F (Priming)", "Expanse Priming",
 # key: (axis label, scale, title)
 KEYS = {
     "cov0.2": (r"Clusters ($\tau$=0.2)", 1.0, "Discovery"),
+    "cov0.3": (r"Clusters ($\tau$=0.3)", 1.0, "Fine discovery"),
     "new_total": ("New clusters", 1.0, "Novelty"),
     "sample_val": ("Validity (%)", 100.0, "Validity"),
     "outside": ("Outside reference (%)", 100.0, "Outside reference"),
@@ -816,12 +817,121 @@ def table(budget=NFE_BUDGET, it=IT, nfes=(1, 4, 100)):
                   + " ".join(cells))
 
 
+# ----------------------------------------------------------------- step sweep
+
+STEP_PARADIGMS = (("drift", "Drift"), ("prime", "Priming"), ("flow", "Flow"))
+STEP_RUN = re.compile(r"(drift|prime|flow|qm9n)(_rec)?(?:_n(\d))?_s(\d+)$")
+STEP_LATE = ("ckpt_100.pt", "ckpt_150.pt", "last.pt")
+STEP_KS = (1, 2, 3, 4)
+STEP_KEYS = ("new_total", "cov0.2", "cov0.3", "sample_val")
+
+
+def step_cells(cells):
+    """Scored cells of the step runs keyed by (paradigm, arm, training steps, seed) and then by
+    (checkpoint, scoring steps). The 4-step drift runs are qm9n, and the 4-step Priming and flow
+    runs carry no step token."""
+    out = collections.defaultdict(dict)
+    for r in cells:
+        if r.get("nfe_budget") != NFE_BUDGET or float(r.get("alpha", 1.0)) != 1.0:
+            continue
+        m = STEP_RUN.match(r["run"])
+        if m is None:
+            continue
+        par, rec, k, seed = m.groups()
+        par = "drift" if par == "qm9n" else par
+        key = (par, "Rec-F" if rec else "Expanse", int(k) if k else 4, int(seed))
+        out[key][(r["ckpt"], r["nfe_per_sample"])] = r
+    return out
+
+
+def actflow_last(cells):
+    """ActFlow rows at the last checkpoint of each seed, grouped by scoring steps."""
+    best = {}
+    for r in cells:
+        if r.get("nfe_budget") != NFE_BUDGET or not r["run"].startswith("af_w10_s"):
+            continue
+        ck = r["ckpt"]
+        rank = 10 ** 6 if ck == "last.pt" else int(re.sub(r"\D", "", ck) or -1)
+        k = (r["run"], r["nfe_per_sample"])
+        if k not in best or rank > best[k][0]:
+            best[k] = (rank, r)
+    out = collections.defaultdict(list)
+    for (_, nfe), (_, r) in best.items():
+        out[nfe].append(r)
+    return out
+
+STEP_MIN_VALID = 100
+
+
+def usable(rows, key):
+    """Rows whose metric is meaningful. The outside fraction of a cell with fewer than
+    STEP_MIN_VALID valid molecules is a ratio of a handful of molecules."""
+    return [r for r in rows if key != "outside" or r.get("n_valid", 0) >= STEP_MIN_VALID]
+
+def late_value(c, nfe, key):
+    rows = usable([c[(ck, nfe)] for ck in STEP_LATE if (ck, nfe) in c], key)
+    return float(np.mean([r[key] for r in rows])) if rows else None
+
+
+def steps_figure(out=None):
+    """Each paradigm trained and scored at k steps, one seed. The dashed line is the start
+    generator at the same k, averaged over every run of the paradigm. ActFlow is its last
+    checkpoint at k steps, and its 100-step value is the dotted line."""
+    out = out or FIG / "qm9_steps.png"
+    allc = read_cells()
+    cells = step_cells(allc)
+    af = actflow_last(allc)
+    pars = [(p, n) for p, n in STEP_PARADIGMS if any(q[0] == p for q in cells)]
+    if not pars:
+        print("no step rows")
+        return
+    keys = keys_for(STEP_KEYS)
+    h = handles(("Expanse", "Rec-F", "ActFlow"), ("Expanse", "Rec-F", "ActFlow, same steps"))
+    h += [teacher_handle("Start generator"),
+          Line2D([], [], color=STYLE["ActFlow (100 NFE)"]["color"], ls=":", lw=1.0,
+                 label="ActFlow, 100 steps")]
+    fig, ax = grid(len(keys), len(pars), rows_needed(len(h), 3))
+    for col, (par, name) in enumerate(pars):
+        mine = {q: c for q, c in cells.items() if q[0] == par}
+        for row, (key, ylab, scale, title) in enumerate(keys):
+            a = ax[row, col]
+            xs, ys = [], []
+            for k in STEP_KS:
+                v = [c[("pretrained.pt", k)][key] for c in mine.values()
+                     if ("pretrained.pt", k) in c]
+                if v:
+                    xs.append(k)
+                    ys.append(scale * float(np.mean(v)))
+            a.plot(xs, ys, color=C_ABL_NP, ls="--", lw=1.0, zorder=1)
+            for arm in ("Rec-F", "Expanse"):
+                xs, ys = [], []
+                for k in STEP_KS:
+                    v = [late_value(c, k, key) for q, c in mine.items()
+                         if q[1] == arm and q[2] == k]
+                    v = [x for x in v if x is not None]
+                    if v:
+                        xs.append(k)
+                        ys.append(scale * float(np.mean(v)))
+                a.errorbar(xs, ys, lw=LW, zorder=3, **STYLE[arm])
+            xs = [k for k in STEP_KS if usable(af.get(k, []), key)]
+            ms = [mean_sd(vals(usable(af[k], key), key, scale)) for k in xs]
+            a.errorbar(xs, [m[0] for m in ms], yerr=[m[1] for m in ms], lw=LW, capsize=CAP,
+                       zorder=2, **STYLE["ActFlow"])
+            v = vals(af.get(100, []), key, scale)
+            if v:
+                a.axhline(float(np.mean(v)), color=STYLE["ActFlow (100 NFE)"]["color"],
+                          ls=":", lw=1.0, zorder=1)
+            frame(a, chr(97 + row * len(pars) + col), "%s, %s" % (name, title), "Steps",
+                  ylab, STEP_KS)
+    finish(fig, out, h, 3)
+
+
 # ------------------------------------------------------------------- driver
 
 FIGURES = (("panel", panel_figure), ("factorial", factorial_figure),
            ("rejection", rejection_figure), ("iters", iterations_figure),
-           ("budget", budget_figure), ("cost", cost_figure), ("scaling", scaling_figure))
-
+           ("budget", budget_figure), ("cost", cost_figure), ("scaling", scaling_figure),
+           ("steps", steps_figure))
 
 def main():
     set_style()
